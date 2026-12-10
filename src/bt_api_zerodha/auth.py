@@ -177,7 +177,7 @@ def extract_zerodha_credentials(kwargs: dict[str, Any]) -> CredentialBinding:
     raw_access = str(binding.extra_secrets.get("access_token") or "")
     if raw_access.strip():
         stripped = _strip_token_prefix(raw_access)
-        if ":" in stripped and not binding.api_key:
+        if stripped.count(":") == 1 and not binding.api_key:
             lhs, rhs = stripped.split(":", 1)
             if lhs.strip() and rhs.strip():
                 extra = dict(binding.extra_secrets)

@@ -1159,3 +1159,70 @@ def test_ocr08_ws_interruptible_stop_error_redaction_and_transient_probe_resilie
         probe_mode = "200"
         assert mkt_port.verify_paid_market_data_access() is True
         assert mkt_port.is_market_ready() is True
+
+
+# ── OCR-09: Token Registry Bijection, Bool Guards, Segment Aliases & Multi-Colon Auth ──
+def test_ocr09_token_registry_bijection_bool_guards_segment_aliases_and_multicolon_auth() -> None:
+    import uuid
+
+    from bt_api_zerodha.auth import extract_zerodha_credentials, has_usable_kite_session
+    from bt_api_zerodha.instrument_rules import project_zerodha_instrument_rules
+    from bt_api_zerodha.symbol_codec import (
+        InstrumentTokenRegistry,
+        compute_instrument_token,
+        exchange_from_instrument_token,
+    )
+
+    with pytest.raises(ContractError):
+        compute_instrument_token("NSE", True)
+    with pytest.raises(ContractError):
+        exchange_from_instrument_token(True)
+
+    reg = InstrumentTokenRegistry(initial={})
+    with pytest.raises(ContractError):
+        reg.register("NSE:INFY", True)
+    with pytest.raises(ContractError):
+        reg.get_symbol(True)
+
+    reg.register("NFO:NIFTY26NOVFUT", 5720322)
+    assert reg.get_token("NFO:NIFTY26NOVFUT") == 5720322
+    assert reg.get_symbol(5720322) == "NFO:NIFTY26NOVFUT"
+
+    reg.register("NFO:NIFTY26DECFUT", 5720322)
+    assert reg.get_symbol(5720322) == "NFO:NIFTY26DECFUT"
+    assert reg.get_token("NFO:NIFTY26NOVFUT") is None
+
+    reg.register("NFO:NIFTY26DECFUT", 5799999)
+    assert reg.get_token("NFO:NIFTY26DECFUT") == 5799999
+    assert reg.get_symbol(5720322) is None
+
+    alias_rows = [
+        {
+            "instrument_token": 5720322,
+            "tradingsymbol": "NIFTY26DECFUT",
+            "tick_size": "0.05",
+            "lot_size": "75",
+            "instrument_type": "FUT",
+            "segment": "NFO-FUT",
+        },
+        {
+            "instrument_token": 412678,
+            "tradingsymbol": "USDINR26DECFUT",
+            "tick_size": "0.0025",
+            "lot_size": "1",
+            "instrument_type": "FUT",
+            "segment": "BSECDS",
+        },
+    ]
+    specs = project_zerodha_instrument_rules(alias_rows)
+    assert [s.instrument_id.canonical_symbol for s in specs] == [
+        "NFO:NIFTY26DECFUT",
+        "BCD:USDINR26DECFUT",
+    ]
+
+    k_id = f"k9_{uuid.uuid4().hex[:8]}"
+    tok_id = f"t9_{uuid.uuid4().hex[:16]}"
+    malformed_kw = {"access_token": f"{k_id}:{k_id}:{tok_id}"}
+    bad_binding = extract_zerodha_credentials(malformed_kw)
+    assert bad_binding.api_key is None
+    assert has_usable_kite_session(bad_binding) is False

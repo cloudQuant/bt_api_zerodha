@@ -31,7 +31,7 @@ from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
 from bt_api_zerodha.normalization import to_decimal
-from bt_api_zerodha.symbol_codec import VALID_ZERODHA_EXCHANGES, normalize_zerodha_exchange
+from bt_api_zerodha.symbol_codec import normalize_zerodha_exchange
 
 DEFAULT_MAX_INSTRUMENTS_CSV_BYTES = 64 * 1024 * 1024  # 64 MiB decompressed cap
 _GZIP_READ_CHUNK_BYTES = 65_536
@@ -181,9 +181,10 @@ def project_zerodha_instrument_rules(
         raw_exch = str(row.get("exchange") or row.get("segment") or "").strip().upper()
         if not raw_exch or raw_exch == "MF":
             continue
-        if raw_exch not in VALID_ZERODHA_EXCHANGES:
+        try:
+            exch = normalize_zerodha_exchange(raw_exch)
+        except ContractError:
             continue
-        exch = normalize_zerodha_exchange(raw_exch)
 
         seg_str = str(row.get("segment") or "").strip().upper()
         if (exch == "INDICES" or "INDICES" in seg_str) and not include_indices:

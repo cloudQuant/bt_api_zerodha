@@ -136,6 +136,10 @@ __all__ = [
 
 def compute_instrument_token(exchange: str, exchange_token: int) -> int:
     """Compute Kite 32-bit `instrument_token = (exchange_token << 8) | segment_id`."""
+    if isinstance(exchange_token, bool) or not isinstance(exchange_token, int):
+        raise ContractError(
+            f"[ZERODHA] exchange_token must be a positive integer, got {exchange_token!r}"
+        )
     norm_exch = normalize_zerodha_exchange(exchange)
     seg_id = KITE_SEGMENT_ID_BY_EXCHANGE.get(norm_exch)
     if seg_id is None or exchange_token <= 0:
@@ -143,14 +147,18 @@ def compute_instrument_token(exchange: str, exchange_token: int) -> int:
             f"[ZERODHA] Cannot compute instrument_token for exchange={exchange!r}, "
             f"exchange_token={exchange_token!r}"
         )
-    return (int(exchange_token) << 8) | seg_id
+    return (exchange_token << 8) | seg_id
 
 
 def exchange_from_instrument_token(instrument_token: int) -> str:
     """Extract exchange code from Kite `instrument_token & 0xff` segment byte."""
-    if instrument_token <= 0:
+    if (
+        isinstance(instrument_token, bool)
+        or not isinstance(instrument_token, int)
+        or instrument_token <= 0
+    ):
         raise ContractError(f"[ZERODHA] instrument_token must be > 0, got {instrument_token!r}")
-    seg = int(instrument_token) & 0xFF
+    seg = instrument_token & 0xFF
     return KITE_EXCHANGE_BY_SEGMENT_ID.get(seg, "NSE")
 
 
@@ -190,12 +198,30 @@ class InstrumentTokenRegistry:
             self.register(sym, tok)
 
     def register(self, canonical_symbol: str, instrument_token: int) -> None:
+        if isinstance(instrument_token, bool) or not isinstance(instrument_token, int):
+            raise ContractError(
+                f"[ZERODHA] instrument_token must be an integer, got {instrument_token!r}"
+            )
         exch, tsym = parse_zerodha_symbol(canonical_symbol)
         canon = f"{exch}:{tsym}"
-        tok = int(instrument_token)
+        tok = instrument_token
         if tok <= 0:
             raise ContractError(f"[ZERODHA] instrument_token must be > 0, got {instrument_token!r}")
         with self._lock:
+            old_tok = self._token_by_symbol.get(canon)
+            if (
+                old_tok is not None
+                and old_tok != tok
+                and self._symbol_by_token.get(old_tok) == canon
+            ):
+                self._symbol_by_token.pop(old_tok, None)
+            old_sym = self._symbol_by_token.get(tok)
+            if (
+                old_sym is not None
+                and old_sym != canon
+                and self._token_by_symbol.get(old_sym) == tok
+            ):
+                self._token_by_symbol.pop(old_sym, None)
             self._token_by_symbol[canon] = tok
             self._symbol_by_token[tok] = canon
 
@@ -205,8 +231,12 @@ class InstrumentTokenRegistry:
             return self._token_by_symbol.get(f"{exch}:{tsym}")
 
     def get_symbol(self, instrument_token: int) -> str | None:
+        if isinstance(instrument_token, bool) or not isinstance(instrument_token, int):
+            raise ContractError(
+                f"[ZERODHA] instrument_token must be an integer, got {instrument_token!r}"
+            )
         with self._lock:
-            return self._symbol_by_token.get(int(instrument_token))
+            return self._symbol_by_token.get(instrument_token)
 
     def snapshot_symbol_to_token(self) -> dict[str, int]:
         with self._lock:
