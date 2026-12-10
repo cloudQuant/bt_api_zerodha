@@ -19,7 +19,11 @@ from typing import Any
 from bt_api_base._compat import Self
 from bt_api_base.containers.orderbooks.orderbook import OrderBookData
 
-from bt_api_zerodha.containers._helpers import decode_zerodha_json, snapshot_payload
+from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
+    decode_zerodha_json,
+    snapshot_payload,
+)
 from bt_api_zerodha.containers.tickers import extract_zerodha_quote_row
 from bt_api_zerodha.normalization import to_decimal, ws_scaled_int_to_inr
 from bt_api_zerodha.symbol_codec import exchange_from_instrument_token
@@ -65,7 +69,7 @@ def parse_zerodha_depth_side(
     return tuple((px, aggregated[px][0], aggregated[px][1]) for px in sorted_prices)
 
 
-class ZerodhaOrderBookData(OrderBookData):
+class ZerodhaOrderBookData(ZerodhaFrozenContainerMixin, OrderBookData):
     """Frozen-safe Zerodha Kite Connect v3 5-level Market Depth container."""
 
     def __init__(
@@ -85,6 +89,9 @@ class ZerodhaOrderBookData(OrderBookData):
         self.local_update_time = time.time()
         self._price_is_ws_scaled_override = price_is_ws_scaled
         self.sequence: int | None = None
+        self._decimal_levels: (
+            tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]] | None
+        ) = None
         self.has_been_init_data = False
 
     def _resolve_levels(
@@ -156,8 +163,73 @@ class ZerodhaOrderBookData(OrderBookData):
         self.ask_price_list = [float(px) for px, _qty, _cnt in asks]
         self.ask_volume_list = [float(qty) for _px, qty, _cnt in asks]
         self.ask_trade_nums = [cnt for _px, _qty, cnt in asks]
+        self._decimal_levels = (
+            tuple((px, qty) for px, qty, _ in bids),
+            tuple((px, qty) for px, qty, _ in asks),
+        )
+        self.all_data = {
+            "exchange_name": self.exchange_name,
+            "symbol_name": self.symbol_name,
+            "asset_type": self.asset_type,
+            "order_book_symbol_name": self.order_book_symbol_name,
+            "local_update_time": self.local_update_time,
+            "server_time": self.server_time,
+            "bid_price_list": list(self.bid_price_list),
+            "ask_price_list": list(self.ask_price_list),
+            "bid_volume_list": list(self.bid_volume_list),
+            "ask_volume_list": list(self.ask_volume_list),
+            "bid_trade_nums": list(self.bid_trade_nums),
+            "ask_trade_nums": list(self.ask_trade_nums),
+        }
         self.has_been_init_data = True
         return self
+
+    def get_bid_price_list(self) -> list[float]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_price_list or ())
+
+    def get_ask_price_list(self) -> list[float]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_price_list or ())
+
+    def get_bid_volume_list(self) -> list[float]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_volume_list or ())
+
+    def get_ask_volume_list(self) -> list[float]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_volume_list or ())
+
+    def get_bid_trade_nums(self) -> list[int]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.bid_trade_nums or ())
+
+    def get_ask_trade_nums(self) -> list[int]:
+        if not self.has_been_init_data:
+            self.init_data()
+        return list(self.ask_trade_nums or ())
+
+    def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        base = dict(self.all_data or {})
+        for list_key in (
+            "bid_price_list",
+            "ask_price_list",
+            "bid_volume_list",
+            "ask_volume_list",
+            "bid_trade_nums",
+            "ask_trade_nums",
+        ):
+            val = base.get(list_key)
+            if isinstance(val, list | tuple):
+                base[list_key] = list(val)
+        return base
 
     def extract_decimal_levels(
         self,
@@ -165,6 +237,8 @@ class ZerodhaOrderBookData(OrderBookData):
         """Return exact `(bids, asks)` tuples in INR `Decimal` without float loss."""
         if not self.has_been_init_data:
             self.init_data()
+        if self._decimal_levels is not None:
+            return self._decimal_levels
         _sym, _seq, bids, asks = self._resolve_levels()
         return (
             tuple((px, qty) for px, qty, _ in bids),

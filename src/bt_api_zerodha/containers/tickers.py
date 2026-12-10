@@ -22,6 +22,7 @@ from bt_api_base._compat import Self
 from bt_api_base.containers.tickers.ticker import TickerData
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     opt_ws_scaled_float,
@@ -36,41 +37,79 @@ __all__ = [
     "extract_zerodha_quote_row",
 ]
 
+_QUOTE_VALUE_KEYS: frozenset[str] = frozenset(
+    {"last_price", "instrument_token", "ohlc", "depth", "buy", "sell"}
+)
+
+
+def _is_direct_quote_row(mapping: Mapping[str, Any]) -> bool:
+    return any(k in mapping for k in _QUOTE_VALUE_KEYS)
+
+
+def _select_from_symbol_map(
+    symbol_map: Mapping[str, Any],
+    want: str | None,
+) -> tuple[Mapping[str, Any], bool, str | None]:
+    if want:
+        if want in symbol_map and isinstance(symbol_map[want], Mapping):
+            row = symbol_map[want]
+            return row, bool(row.get("ws_raw_scaled")), want
+        for k, v in symbol_map.items():
+            norm_k = str(k).strip().upper()
+            if norm_k == want and isinstance(v, Mapping):
+                return v, bool(v.get("ws_raw_scaled")), norm_k
+        if ":" not in want:
+            suffix_matches = [
+                (str(k).strip().upper(), v)
+                for k, v in symbol_map.items()
+                if isinstance(v, Mapping) and str(k).strip().upper().endswith(f":{want}")
+            ]
+            if len(suffix_matches) == 1:
+                mk, mv = suffix_matches[0]
+                return mv, bool(mv.get("ws_raw_scaled")), mk
+        return {}, False, want
+
+    for k, v in symbol_map.items():
+        if isinstance(v, Mapping) and _is_direct_quote_row(v):
+            return v, bool(v.get("ws_raw_scaled")), str(k).strip().upper()
+    return {}, False, None
+
 
 def extract_zerodha_quote_row(
     raw: Any,
     *,
     target_symbol: str | None = None,
 ) -> tuple[Mapping[str, Any], bool, str | None]:
-    """Extract `(quote_row, is_ws_scaled, matched_key)` from Kite `/quote*` or WS packet dict."""
-    want = target_symbol.strip().upper() if target_symbol else None
+    """Extract `(quote_row, is_ws_scaled, matched_key)` without cross-symbol contamination."""
+    want = target_symbol.strip().upper() if target_symbol and target_symbol.strip() else None
     if isinstance(raw, Mapping):
         if raw.get("ws_raw_scaled") is True:
             return raw, True, want
         data = raw.get("data")
         if isinstance(data, Mapping):
-            if want and want in data and isinstance(data[want], Mapping):
-                return data[want], False, want
-            for k, v in data.items():
-                if want and str(k).strip().upper() == want and isinstance(v, Mapping):
-                    return v, False, str(k).strip().upper()
-            for k, v in data.items():
-                if isinstance(v, Mapping) and (
-                    "last_price" in v or "instrument_token" in v or "ohlc" in v
-                ):
-                    return v, False, str(k).strip().upper()
-            return data, bool(data.get("ws_raw_scaled")), want
-        if want and want in raw and isinstance(raw[want], Mapping):
-            row = raw[want]
-            return row, bool(row.get("ws_raw_scaled")), want
-        return raw, bool(raw.get("ws_raw_scaled")), want
+            if _is_direct_quote_row(data):
+                return data, bool(data.get("ws_raw_scaled")), want
+            has_nested = any(
+                isinstance(v, Mapping) and _is_direct_quote_row(v) for v in data.values()
+            )
+            if has_nested:
+                return _select_from_symbol_map(data, want)
+            return {}, False, want
+        if _is_direct_quote_row(raw):
+            return raw, bool(raw.get("ws_raw_scaled")), want
+        has_nested_raw = any(
+            isinstance(v, Mapping) and _is_direct_quote_row(v) for v in raw.values()
+        )
+        if has_nested_raw:
+            return _select_from_symbol_map(raw, want)
+        return {}, False, want
     if isinstance(raw, list) and raw and isinstance(raw[0], Mapping):
         first = raw[0]
         return first, bool(first.get("ws_raw_scaled")), want
     return {}, False, want
 
 
-class ZerodhaTickerData(TickerData):
+class ZerodhaTickerData(ZerodhaFrozenContainerMixin, TickerData):
     """Frozen-safe Zerodha Kite Connect v3 REST & WebSocket Ticker container."""
 
     def __init__(
@@ -105,6 +144,7 @@ class ZerodhaTickerData(TickerData):
         self.prev_close: float | None = None
         self.vol_24h: float | None = None
         self.open_interest: float | None = None
+        self._decimals_inr: dict[str, Decimal | None] | None = None
         self.all_data: dict[str, Any] | None = None
         self.has_been_init_data = False
 
@@ -120,6 +160,69 @@ class ZerodhaTickerData(TickerData):
         if tok_int is not None:
             return tok_int, exchange_from_instrument_token(tok_int)
         return None, "NSE"
+
+    @staticmethod
+    def _compute_decimals_inr(
+        row: Mapping[str, Any],
+        *,
+        use_scaled: bool,
+        tok_int: int | None,
+        exch: str,
+    ) -> dict[str, Decimal | None]:
+        def _conv(raw_val: Any) -> Decimal | None:
+            if raw_val is None or isinstance(raw_val, bool) or str(raw_val).strip() == "":
+                return None
+            dec = (
+                ws_scaled_int_to_inr(raw_val, instrument_token=tok_int, exchange=exch)
+                if use_scaled
+                else to_decimal(raw_val, default=None)
+            )
+            return dec if (dec is not None and dec > Decimal("0")) else None
+
+        bid_px: Decimal | None = None
+        ask_px: Decimal | None = None
+        bid_sz: Decimal | None = None
+        ask_sz: Decimal | None = None
+
+        raw_depth = row.get("depth")
+        depth_src: Mapping[str, Any] | None = raw_depth if isinstance(raw_depth, Mapping) else None
+        raw_buys = (depth_src.get("buy") if depth_src is not None else None) or []
+        raw_sells = (depth_src.get("sell") if depth_src is not None else None) or []
+
+        valid_buys = [
+            (px, to_decimal(b.get("quantity"), "0"))
+            for b in raw_buys
+            if isinstance(b, Mapping)
+            and (px := _conv(b.get("price"))) is not None
+            and to_decimal(b.get("quantity"), "0") > Decimal("0")
+        ]
+        valid_sells = [
+            (px, to_decimal(s.get("quantity"), "0"))
+            for s in raw_sells
+            if isinstance(s, Mapping)
+            and (px := _conv(s.get("price"))) is not None
+            and to_decimal(s.get("quantity"), "0") > Decimal("0")
+        ]
+        if valid_buys:
+            valid_buys.sort(key=lambda it: it[0], reverse=True)
+            bid_px, bid_sz = valid_buys[0]
+        if valid_sells:
+            valid_sells.sort(key=lambda it: it[0])
+            ask_px, ask_sz = valid_sells[0]
+
+        raw_ohlc = row.get("ohlc")
+        ohlc: Mapping[str, Any] = raw_ohlc if isinstance(raw_ohlc, Mapping) else {}
+        return {
+            "last_price": _conv(row.get("last_price")),
+            "bid_price": bid_px,
+            "ask_price": ask_px,
+            "bid_size": bid_sz,
+            "ask_size": ask_sz,
+            "open": _conv(ohlc["open"] if "open" in ohlc else row.get("open")),
+            "high": _conv(ohlc["high"] if "high" in ohlc else row.get("high")),
+            "low": _conv(ohlc["low"] if "low" in ohlc else row.get("low")),
+            "close": _conv(ohlc["close"] if "close" in ohlc else row.get("close")),
+        }
 
     def init_data(self) -> Self:
         if self.has_been_init_data:
@@ -169,30 +272,18 @@ class ZerodhaTickerData(TickerData):
         )
         self.open_interest = opt_decimal_float(row.get("oi"))
 
-        raw_depth = row.get("depth")
-        if isinstance(raw_depth, Mapping):
-            buys = [
-                b
-                for b in (raw_depth.get("buy") or [])
-                if isinstance(b, Mapping)
-                and to_decimal(b.get("price"), "0") > Decimal("0")
-                and to_decimal(b.get("quantity"), "0") > Decimal("0")
-            ]
-            sells = [
-                s
-                for s in (raw_depth.get("sell") or [])
-                if isinstance(s, Mapping)
-                and to_decimal(s.get("price"), "0") > Decimal("0")
-                and to_decimal(s.get("quantity"), "0") > Decimal("0")
-            ]
-            if buys:
-                best_b = max(buys, key=lambda b: to_decimal(b.get("price"), "0"))
-                self.bid_price = _px(best_b.get("price"))
-                self.bid_volume = opt_decimal_float(best_b.get("quantity"))
-            if sells:
-                best_s = min(sells, key=lambda s: to_decimal(s.get("price"), "0"))
-                self.ask_price = _px(best_s.get("price"))
-                self.ask_volume = opt_decimal_float(best_s.get("quantity"))
+        decimals_map = self._compute_decimals_inr(
+            row, use_scaled=use_scaled, tok_int=tok_int, exch=exch
+        )
+        self._decimals_inr = decimals_map
+        if decimals_map["bid_price"] is not None:
+            self.bid_price = float(decimals_map["bid_price"])
+        if decimals_map["bid_size"] is not None:
+            self.bid_volume = float(decimals_map["bid_size"])
+        if decimals_map["ask_price"] is not None:
+            self.ask_price = float(decimals_map["ask_price"])
+        if decimals_map["ask_size"] is not None:
+            self.ask_volume = float(decimals_map["ask_size"])
 
         self.all_data = {
             "exchange_name": self.exchange_name,
@@ -300,6 +391,8 @@ class ZerodhaTickerData(TickerData):
         """Extract exact `Decimal` INR prices & BBO directly from payload without float drift."""
         if not self.has_been_init_data:
             self.init_data()
+        if self._decimals_inr is not None:
+            return dict(self._decimals_inr)
         row, auto_scaled, _matched = extract_zerodha_quote_row(
             self.ticker_data, target_symbol=self.symbol_name
         )
@@ -309,61 +402,7 @@ class ZerodhaTickerData(TickerData):
             else auto_scaled
         )
         tok_int, exch = self._resolve_token_and_exchange(row)
-
-        def _conv(raw_val: Any) -> Decimal | None:
-            if raw_val is None or str(raw_val).strip() == "":
-                return None
-            dec = (
-                ws_scaled_int_to_inr(raw_val, instrument_token=tok_int, exchange=exch)
-                if use_scaled
-                else to_decimal(raw_val, default=None)
-            )
-            return dec if (dec is not None and dec > Decimal("0")) else None
-
-        bid_px: Decimal | None = None
-        ask_px: Decimal | None = None
-        bid_sz: Decimal | None = None
-        ask_sz: Decimal | None = None
-
-        raw_depth = row.get("depth")
-        depth_src: Mapping[str, Any] | None = raw_depth if isinstance(raw_depth, Mapping) else None
-        raw_buys = (depth_src.get("buy") if depth_src is not None else None) or []
-        raw_sells = (depth_src.get("sell") if depth_src is not None else None) or []
-
-        valid_buys = [
-            (px, to_decimal(b.get("quantity"), "0"))
-            for b in raw_buys
-            if isinstance(b, Mapping)
-            and (px := _conv(b.get("price"))) is not None
-            and to_decimal(b.get("quantity"), "0") > Decimal("0")
-        ]
-        valid_sells = [
-            (px, to_decimal(s.get("quantity"), "0"))
-            for s in raw_sells
-            if isinstance(s, Mapping)
-            and (px := _conv(s.get("price"))) is not None
-            and to_decimal(s.get("quantity"), "0") > Decimal("0")
-        ]
-        if valid_buys:
-            valid_buys.sort(key=lambda it: it[0], reverse=True)
-            bid_px, bid_sz = valid_buys[0]
-        if valid_sells:
-            valid_sells.sort(key=lambda it: it[0])
-            ask_px, ask_sz = valid_sells[0]
-
-        raw_ohlc = row.get("ohlc")
-        ohlc: Mapping[str, Any] = raw_ohlc if isinstance(raw_ohlc, Mapping) else {}
-        return {
-            "last_price": _conv(row.get("last_price")),
-            "bid_price": bid_px,
-            "ask_price": ask_px,
-            "bid_size": bid_sz,
-            "ask_size": ask_sz,
-            "open": _conv(ohlc["open"] if "open" in ohlc else row.get("open")),
-            "high": _conv(ohlc["high"] if "high" in ohlc else row.get("high")),
-            "low": _conv(ohlc["low"] if "low" in ohlc else row.get("low")),
-            "close": _conv(ohlc["close"] if "close" in ohlc else row.get("close")),
-        }
+        return self._compute_decimals_inr(row, use_scaled=use_scaled, tok_int=tok_int, exch=exch)
 
     def __str__(self) -> str:
         return json.dumps(self.get_all_data())

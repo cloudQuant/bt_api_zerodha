@@ -420,3 +420,120 @@ def test_bhs03_recursive_error_redaction_and_5xx_ambiguity_precedence() -> None:
     assert extracted.execution_unknown is True
     assert extracted.definite_reject is False
     assert extracted.is_auth_error is False
+
+
+# ── BHS-04: Quote/OrderBook Cross-Symbol Isolation, Ack Status & Freeze/Deepcopy Safety ──
+def test_bhs04_cross_symbol_isolation_cancel_modify_ack_and_frozen_containers() -> None:
+    import copy
+    from decimal import Decimal
+
+    from bt_api_base.containers.orders.order import OrderStatus
+
+    from bt_api_zerodha.containers import (
+        ZerodhaAccountData,
+        ZerodhaBalanceData,
+        ZerodhaBarData,
+        ZerodhaOrderBookData,
+        ZerodhaOrderData,
+        ZerodhaPositionData,
+        ZerodhaSymbolData,
+        ZerodhaTickerData,
+        ZerodhaTradeData,
+    )
+    from tests.conftest import build_mock_feed
+
+    # 1. Requesting NSE:INFY against a payload containing ONLY NSE:TCS MUST NOT contaminate!
+    other_quote = {
+        "status": "success",
+        "data": {
+            "NSE:TCS": {
+                "instrument_token": 2953217,
+                "last_price": 3890.25,
+                "depth": {
+                    "buy": [{"price": 3890.0, "quantity": 25, "orders": 2}],
+                    "sell": [{"price": 3890.5, "quantity": 30, "orders": 3}],
+                },
+            }
+        },
+    }
+    infy_tk = ZerodhaTickerData(other_quote, "NSE:INFY", "STK", True).init_data()
+    assert infy_tk.get_last_price() is None
+    assert infy_tk.extract_decimals_inr()["last_price"] is None
+
+    infy_ob = ZerodhaOrderBookData(other_quote, "NSE:INFY", "STK", True).init_data()
+    assert infy_ob.get_bid_price_list() == []
+    assert infy_ob.get_ask_price_list() == []
+    assert infy_ob.extract_decimal_levels() == ((), ())
+
+    # 2. cancel_order -> CANCELED and modify_order -> ACCEPTED (not SUBMITTED!)
+    feed = build_mock_feed(environment="paper")
+    try:
+        cancel_resp = feed.cancel_order("NSE:INFY", "220303000308932")
+        cancel_orders = cancel_resp.get_data()
+        assert len(cancel_orders) == 1
+        assert cancel_orders[0].get_order_status() == OrderStatus.CANCELED
+
+        mod_resp = feed.modify_order(order_id="220303000308932", price=Decimal("1541.50"))
+        mod_orders = mod_resp.get_data()
+        assert len(mod_orders) == 1
+        assert mod_orders[0].get_order_status() == OrderStatus.ACCEPTED
+    finally:
+        feed.disconnect()
+
+    # 3. Demat holding with 0 quantity -> position_side == "NET"
+    zero_holding = {
+        "isin": "INE009A01021",
+        "tradingsymbol": "INFY",
+        "exchange": "NSE",
+        "quantity": 0,
+        "t1_quantity": 0,
+        "average_price": 0.0,
+        "last_price": 1548.5,
+        "pnl": 0.0,
+    }
+    pos_zero = ZerodhaPositionData(zero_holding, "NSE:INFY", "STK", True).init_data()
+    assert pos_zero.get_position_side() == "NET"
+
+    # 4. All 9 containers: freeze() BEFORE get_all_data()/str()/deepcopy()/list getters
+    tcs_quote = copy.deepcopy(other_quote)
+    containers = [
+        ZerodhaAccountData({"data": {"equity": {"net": 1000.0}}}, "INR", "STK", True),
+        ZerodhaBalanceData({"data": {"equity": {"net": 1000.0}}}, "INR", "STK", True),
+        ZerodhaBarData(
+            [["2025-01-17T09:15:00+0530", 100, 105, 99, 102, 500]], "NSE:INFY", "STK", True
+        ),
+        ZerodhaOrderBookData(tcs_quote, "NSE:TCS", "STK", True),
+        ZerodhaOrderData({"data": {"order_id": "101"}}, "NSE:TCS", "STK", True),
+        ZerodhaPositionData(zero_holding, "NSE:INFY", "STK", True),
+        ZerodhaSymbolData({"exchange": "NSE", "tradingsymbol": "TCS", "tick_size": 0.05}, True),
+        ZerodhaTickerData(tcs_quote, "NSE:TCS", "STK", True),
+        ZerodhaTradeData(
+            {"trade_id": "901", "order_id": "101", "quantity": 5, "average_price": 100.0},
+            "NSE:TCS",
+            "STK",
+            True,
+        ),
+    ]
+    for item in containers:
+        item.freeze()
+        assert item.is_frozen() is True
+        all_d = item.get_all_data()
+        assert isinstance(all_d, dict)
+        assert len(str(item)) > 0
+        cloned = copy.deepcopy(item)
+        assert cloned.is_frozen() is True
+        assert cloned.get_all_data() == all_d
+
+    frozen_ob = containers[3]
+    assert isinstance(frozen_ob, ZerodhaOrderBookData)
+    assert isinstance(frozen_ob.get_bid_price_list(), list)
+    assert isinstance(frozen_ob.get_ask_price_list(), list)
+    assert isinstance(frozen_ob.get_bid_volume_list(), list)
+    assert isinstance(frozen_ob.get_ask_volume_list(), list)
+    assert isinstance(frozen_ob.get_bid_trade_nums(), list)
+    assert isinstance(frozen_ob.get_ask_trade_nums(), list)
+    assert len(frozen_ob.extract_decimal_levels()[0]) == 1
+
+    frozen_tk = containers[7]
+    assert isinstance(frozen_tk, ZerodhaTickerData)
+    assert frozen_tk.extract_decimals_inr()["last_price"] == Decimal("3890.25")

@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from bt_api_base.containers.orders.order import OrderStatus
 from bt_api_base.containers.requestdatas.request_data import RequestData
 from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
 
@@ -890,12 +891,26 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
             raise ContractError("[ZERODHA] modify_order requires at least one modified parameter")
 
         sym_label = self._canonical_symbol(symbol) if symbol else ""
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
+            items = [
+                ZerodhaOrderData(
+                    raw,
+                    sym_label,
+                    self.asset_type,
+                    True,
+                    ack_order_status=OrderStatus.ACCEPTED,
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
         return self.request(
             "modify_order",
             path_params={"variety": norm_variety, "order_id": oid},
             body=form_body,
             extra_data={"symbol_name": sym_label},
             operation_kind="write",
+            normalize_func=_norm,
         )
 
     def cancel_order(
@@ -915,7 +930,15 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         sym_label = self._canonical_symbol(str(symbol)) if symbol else ""
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
-            items = [ZerodhaOrderData(raw, sym_label, self.asset_type, True).init_data()]
+            items = [
+                ZerodhaOrderData(
+                    raw,
+                    sym_label,
+                    self.asset_type,
+                    True,
+                    ack_order_status=OrderStatus.CANCELED,
+                ).init_data()
+            ]
             return items, is_zerodha_payload_success(raw)
 
         extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}

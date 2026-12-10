@@ -9,6 +9,7 @@ from typing import Any
 from bt_api_base.containers.trades.trade import TradeData
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     parse_epoch_seconds,
@@ -50,7 +51,7 @@ def extract_zerodha_trade_row(
     return rows[0]
 
 
-class ZerodhaTradeData(TradeData):
+class ZerodhaTradeData(ZerodhaFrozenContainerMixin, TradeData):
     """Frozen-safe Zerodha Kite Connect v3 execution trade/fill container."""
 
     def __init__(
@@ -101,3 +102,10 @@ class ZerodhaTradeData(TradeData):
         self.trade_fee_symbol = "INR"
         self.has_been_init_data = True
         return self
+
+    def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            return dict(self.all_data)
+        return dict(super().get_all_data())

@@ -5,7 +5,8 @@ Honors official Kite Connect v3 Orders specification (`https://kite.trade/docs/c
   not known at the moment of placing because of the aforementioned reasons... Successful placement
   of an order via the API does not imply its successful execution."`
   Therefore `{"status": "success", "data": {"order_id": "220303000308932"}}` without `status` inside
-  `data` maps strictly to `OrderStatus.SUBMITTED` (NEVER fake `COMPLETED` / `FILLED`!).
+  `data` maps strictly to `OrderStatus.SUBMITTED` for `place_order`, `OrderStatus.CANCELED` for
+  `cancel_order`, and `OrderStatus.ACCEPTED` for `modify_order` (NEVER fake `FILLED`!).
 - `GET /orders/:order_id` returns a chronological state-transition array
   `data: [stage_1, ..., stage_n]`; `extract_zerodha_order_row` selects the **latest** matching
   entry (`rows[-1]`)!
@@ -22,6 +23,7 @@ from bt_api_base._compat import Self
 from bt_api_base.containers.orders.order import OrderData, OrderStatus
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     parse_epoch_seconds,
@@ -66,10 +68,11 @@ def map_zerodha_container_order_status(
     filled_qty: float | None = None,
     pending_qty: float | None = None,
     is_place_ack: bool = False,
+    ack_order_status: OrderStatus = OrderStatus.SUBMITTED,
 ) -> OrderStatus:
     text = str(raw_status or "").strip().upper()
     if not text:
-        return OrderStatus.SUBMITTED if is_place_ack else OrderStatus.UNKNOWN
+        return ack_order_status if is_place_ack else OrderStatus.UNKNOWN
     if text in {"OPEN", "UPDATE", "MODIFIED"} and filled_qty is not None and filled_qty > 0:
         if pending_qty is not None and pending_qty <= 0:
             return OrderStatus.COMPLETED
@@ -116,7 +119,7 @@ def extract_zerodha_order_row(
     return rows[0]
 
 
-class ZerodhaOrderData(OrderData):
+class ZerodhaOrderData(ZerodhaFrozenContainerMixin, OrderData):
     """Frozen-safe Zerodha Kite Connect v3 order container."""
 
     def __init__(
@@ -127,6 +130,7 @@ class ZerodhaOrderData(OrderData):
         has_been_json_encoded: bool = False,
         *,
         target_order_id: str | None = None,
+        ack_order_status: OrderStatus = OrderStatus.SUBMITTED,
     ) -> None:
         isolated = snapshot_payload(order_info)
         super().__init__(isolated, has_been_json_encoded)
@@ -135,6 +139,7 @@ class ZerodhaOrderData(OrderData):
         self.asset_type = asset_type
         self.local_update_time = time.time()
         self._target_order_id = target_order_id
+        self._ack_order_status = ack_order_status
         self.exchange_order_id: str | None = None
         self.has_been_init_data = False
 
@@ -148,7 +153,7 @@ class ZerodhaOrderData(OrderData):
             self.has_been_json_encoded = True
 
         row = extract_zerodha_order_row(self.order_data, target_order_id=self._target_order_id)
-        is_place_ack = bool(row.get("order_id") and "status" not in row)
+        is_ack_only = bool(row.get("order_id") and "status" not in row)
 
         exch = str(row.get("exchange") or "").strip().upper()
         tsym = str(row.get("tradingsymbol") or "").strip().upper()
@@ -174,7 +179,10 @@ class ZerodhaOrderData(OrderData):
         if qty is None and filled is not None and pending is not None:
             qty = filled + pending
         self.order_size = qty
-        self.executed_qty = filled if filled is not None else (0.0 if is_place_ack else None)
+        default_ack_exec = (
+            0.0 if (is_ack_only and self._ack_order_status == OrderStatus.SUBMITTED) else None
+        )
+        self.executed_qty = filled if filled is not None else default_ack_exec
         self.order_price = opt_decimal_float(row.get("price"))
         self.order_avg_price = opt_decimal_float(row.get("average_price"))
         self.stop_loss_trigger_price = opt_decimal_float(row.get("trigger_price"))
@@ -182,7 +190,8 @@ class ZerodhaOrderData(OrderData):
             row.get("status"),
             filled_qty=filled,
             pending_qty=pending,
-            is_place_ack=is_place_ack,
+            is_place_ack=is_ack_only,
+            ack_order_status=self._ack_order_status,
         )
         self.server_time = parse_epoch_seconds(
             row.get("exchange_update_timestamp")
@@ -198,6 +207,12 @@ class ZerodhaOrderData(OrderData):
         return self.exchange_order_id
 
     def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            data = dict(self.all_data)
+            data["exchange_order_id"] = self.exchange_order_id
+            return data
         data = dict(super().get_all_data())
         data["exchange_order_id"] = self.exchange_order_id
         return data

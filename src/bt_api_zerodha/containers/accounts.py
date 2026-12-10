@@ -11,6 +11,7 @@ from bt_api_base.containers.accounts.account import AccountData
 from bt_api_base.containers.balances.balance import BalanceData
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     extract_kite_margins_metrics,
     snapshot_payload,
@@ -22,7 +23,7 @@ __all__ = [
 ]
 
 
-class ZerodhaBalanceData(BalanceData):
+class ZerodhaBalanceData(ZerodhaFrozenContainerMixin, BalanceData):
     """Frozen-safe Zerodha Kite Connect v3 INR margin/balance container."""
 
     def __init__(
@@ -71,12 +72,18 @@ class ZerodhaBalanceData(BalanceData):
         return self
 
     def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            data = dict(self.all_data)
+            data["cash_balance"] = getattr(self, "cash_balance", self.max_withdraw_amount)
+            return data
         data = dict(super().get_all_data())
         data["cash_balance"] = getattr(self, "cash_balance", self.max_withdraw_amount)
         return data
 
 
-class ZerodhaAccountData(AccountData):
+class ZerodhaAccountData(ZerodhaFrozenContainerMixin, AccountData):
     """Frozen-safe Zerodha Kite Connect v3 account summary container."""
 
     def __init__(

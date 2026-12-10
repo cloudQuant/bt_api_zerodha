@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any
+from types import MappingProxyType
+from typing import Any, cast
 
+from bt_api_base._compat import Self
+from bt_api_base.containers.auto_init_mixin import AutoInitMixin
 from bt_api_base.contracts.errors import MalformedPayloadError
 
 from bt_api_zerodha.normalization import (
@@ -17,13 +21,72 @@ from bt_api_zerodha.normalization import (
 )
 
 __all__ = [
+    "ZerodhaFrozenContainerMixin",
     "decode_zerodha_json",
     "extract_kite_margins_metrics",
     "opt_decimal_float",
     "opt_ws_scaled_float",
     "parse_epoch_seconds",
     "snapshot_payload",
+    "thaw_frozen_value",
 ]
+
+
+def thaw_frozen_value(value: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Recursively convert `MappingProxyType` and frozen container state back into plain objects."""
+    if isinstance(value, MappingProxyType):
+        return {k: thaw_frozen_value(v, memo) for k, v in value.items()}
+    if isinstance(value, dict):
+        return {k: thaw_frozen_value(v, memo) for k, v in value.items()}
+    if isinstance(value, list):
+        return [thaw_frozen_value(v, memo) for v in value]
+    if isinstance(value, tuple):
+        return tuple(thaw_frozen_value(v, memo) for v in value)
+    if memo is not None:
+        return copy.deepcopy(value, memo)
+    return copy.deepcopy(value)
+
+
+class ZerodhaFrozenContainerMixin(AutoInitMixin):
+    """Guarantees pre-cached `all_data` before `freeze()` and `copy.deepcopy()` safety."""
+
+    def get_all_data(self) -> dict[str, Any]:
+        return dict(super().get_all_data())  # type: ignore[misc]
+
+    def freeze(self) -> Self:
+        if not self.is_frozen():
+            if not getattr(self, "has_been_init_data", False):
+                init_fn = getattr(self, "init_data", None)
+                if callable(init_fn):
+                    init_fn()
+            self.get_all_data()
+        super().freeze()
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Self:
+        cls = type(self)
+        base_cls = cls.__dict__.get("_frozen_variant_of") or cls
+        was_frozen = self.is_frozen()
+        clone = cast("Self", object.__new__(base_cls))
+        memo[id(self)] = clone
+        raw_state = object.__getattribute__(self, "__dict__")
+        thawed_state = {
+            k: thaw_frozen_value(v, memo) for k, v in raw_state.items() if k != "_frozen"
+        }
+        for list_attr in (
+            "bid_price_list",
+            "ask_price_list",
+            "bid_volume_list",
+            "ask_volume_list",
+            "bid_trade_nums",
+            "ask_trade_nums",
+        ):
+            if list_attr in thawed_state and isinstance(thawed_state[list_attr], tuple):
+                thawed_state[list_attr] = list(thawed_state[list_attr])
+        object.__getattribute__(clone, "__dict__").update(thawed_state)
+        if was_frozen:
+            clone.freeze()
+        return clone
 
 
 def snapshot_payload(value: Any) -> Any:

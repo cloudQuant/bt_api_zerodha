@@ -20,6 +20,7 @@ from bt_api_base._compat import Self
 from bt_api_base.containers.positions.position import PositionData
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     snapshot_payload,
@@ -69,7 +70,7 @@ def extract_zerodha_position_row(
     return rows[0]
 
 
-class ZerodhaPositionData(PositionData):
+class ZerodhaPositionData(ZerodhaFrozenContainerMixin, PositionData):
     """Frozen-safe Zerodha Kite Connect v3 net position & Demat equity holding container."""
 
     def __init__(
@@ -114,7 +115,12 @@ class ZerodhaPositionData(PositionData):
         if "isin" in row or "t1_quantity" in row:
             qty = to_decimal(row.get("quantity"), "0") + to_decimal(row.get("t1_quantity"), "0")
             self.position_volume = float(abs(qty))
-            self.position_side = "LONG" if qty >= Decimal("0") else "SHORT"
+            if qty > Decimal("0"):
+                self.position_side = "LONG"
+            elif qty < Decimal("0"):
+                self.position_side = "SHORT"
+            else:
+                self.position_side = "NET"
             self.avg_price = opt_decimal_float(row.get("average_price"))
             self.mark_price = opt_decimal_float(row.get("last_price"))
             self.position_unrealized_pnl = opt_decimal_float(row.get("pnl"))
@@ -157,3 +163,10 @@ class ZerodhaPositionData(PositionData):
         self.position_id = f"{self.position_symbol_name}:{self.margin_type or 'MIS'}"
         self.has_been_init_data = True
         return self
+
+    def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            return dict(self.all_data)
+        return dict(super().get_all_data())

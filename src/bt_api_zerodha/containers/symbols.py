@@ -9,6 +9,7 @@ from typing import Any
 from bt_api_base.containers.symbols.symbol import SymbolData
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     snapshot_payload,
@@ -54,7 +55,7 @@ def _extract_instrument_row(raw: Any, *, target_symbol: str | None = None) -> Ma
     return rows[0]
 
 
-class ZerodhaSymbolData(SymbolData):
+class ZerodhaSymbolData(ZerodhaFrozenContainerMixin, SymbolData):
     """Frozen-safe Zerodha Kite Connect v3 instrument specification container."""
 
     def __init__(
@@ -121,6 +122,14 @@ class ZerodhaSymbolData(SymbolData):
         return self
 
     def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            data = dict(self.all_data)
+            data["instrument_token"] = self.instrument_token
+            data["price_tick"] = self.price_unit
+            data["strike_price"] = self.strike_price
+            return data
         data = dict(super().get_all_data())
         data["instrument_token"] = self.instrument_token
         data["price_tick"] = self.price_unit

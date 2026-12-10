@@ -16,6 +16,7 @@ from bt_api_base.containers.bars.bar import BarData
 from bt_api_base.contracts.models import BarSnapshot
 
 from bt_api_zerodha.containers._helpers import (
+    ZerodhaFrozenContainerMixin,
     decode_zerodha_json,
     opt_decimal_float,
     parse_epoch_seconds,
@@ -83,7 +84,7 @@ def project_zerodha_bar_snapshots(
     return tuple(by_ts[k] for k in sorted(by_ts))
 
 
-class ZerodhaBarData(BarData):
+class ZerodhaBarData(ZerodhaFrozenContainerMixin, BarData):
     """Frozen-safe Zerodha Kite Connect v3 Historical Candle container."""
 
     def __init__(
@@ -127,3 +128,10 @@ class ZerodhaBarData(BarData):
             self.bar_status = True
         self.has_been_init_data = True
         return self
+
+    def get_all_data(self) -> dict[str, Any]:
+        if not self.has_been_init_data:
+            self.init_data()
+        if self.all_data is not None:
+            return dict(self.all_data)
+        return dict(super().get_all_data())
