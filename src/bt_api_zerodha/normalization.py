@@ -95,6 +95,8 @@ __all__ = [
     "format_kite_ist_datetime",
     "is_fill_after_cursor",
     "kite_ws_divisor_for_token",
+    "parse_strict_bool",
+    "parse_strict_int",
     "parse_zerodha_fills_cursor",
     "parse_zerodha_timestamp_utc",
     "resolve_kite_candle_interval",
@@ -143,6 +145,53 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
     if not dec.is_finite():
         raise ContractError(f"[ZERODHA] Non-finite numeric value {raw!r}")
     return dec
+
+
+def parse_strict_int(
+    value: Any,
+    *,
+    field_name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Parse an exact integer value, rejecting `bool`, `None`, and fractional numbers."""
+    if value is None or isinstance(value, bool):
+        raise ContractError(
+            f"[ZERODHA] {field_name} must be an integer (bool/None rejected), got {value!r}"
+        )
+    dec = to_decimal(value, default=None)
+    if dec != dec.to_integral_value():
+        raise ContractError(
+            f"[ZERODHA] {field_name} must be an exact integer without fractional part, "
+            f"got {value!r}"
+        )
+    parsed = int(dec)
+    if min_value is not None and parsed < min_value:
+        raise ContractError(f"[ZERODHA] {field_name} must be >= {min_value}, got {parsed}")
+    if max_value is not None and parsed > max_value:
+        raise ContractError(f"[ZERODHA] {field_name} must be <= {max_value}, got {parsed}")
+    return parsed
+
+
+def parse_strict_bool(value: Any, *, field_name: str) -> bool:
+    """Parse an explicit boolean flag without Python's `bool('false') == True` trap."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        raise ContractError(f"[ZERODHA] {field_name} integer boolean must be 0 or 1, got {value!r}")
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+    raise ContractError(
+        f"[ZERODHA] {field_name} must be a boolean or 'true'/'false', got {value!r}"
+    )
 
 
 def kite_ws_divisor_for_token(

@@ -68,6 +68,8 @@ from bt_api_zerodha.errors import (
 from bt_api_zerodha.feeds.stock import VALID_KITE_ORDER_VARIETIES, ZerodhaRequestDataStock
 from bt_api_zerodha.normalization import (
     derive_zerodha_order_tag,
+    parse_strict_bool,
+    parse_strict_int,
     parse_zerodha_timestamp_utc,
     resolve_order_quantity_shares,
     to_decimal,
@@ -740,6 +742,13 @@ class ZerodhaDirectWriteProvider:
         trig_px: Decimal | None = None
         if request.order_type == OrderType.STOP_LIMIT:
             kite_otype = "SL"
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "InputException",
+                    "Kite SL (Stoploss-Limit) order requires price > 0",
+                )
             trig_val = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
             if trig_val <= Decimal("0"):
                 return self._reject(
@@ -769,6 +778,13 @@ class ZerodhaDirectWriteProvider:
             )
         else:
             kite_otype = "LIMIT"
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "InputException",
+                    "Kite LIMIT order requires price > 0",
+                )
             trig_px = (
                 to_decimal(ext["trigger_price"], "0")
                 if ext.get("trigger_price") is not None
@@ -780,11 +796,67 @@ class ZerodhaDirectWriteProvider:
             if ext.get("validity")
             else ("IOC" if request.time_in_force == TimeInForce.IOC else "DAY")
         )
-        val_ttl = int(ext["validity_ttl"]) if ext.get("validity_ttl") is not None else None
-        mkt_prot = (
-            int(ext["market_protection"]) if ext.get("market_protection") is not None else None
-        )
-        autoslice = bool(ext["autoslice"]) if ext.get("autoslice") is not None else None
+        try:
+            val_ttl = (
+                parse_strict_int(ext["validity_ttl"], field_name="validity_ttl", min_value=1)
+                if ext.get("validity_ttl") is not None
+                else None
+            )
+            if validity == "TTL" and val_ttl is None:
+                raise ContractError(
+                    "[ZERODHA] validity='TTL' requires positive integer validity_ttl"
+                )
+            mkt_prot = (
+                parse_strict_int(ext["market_protection"], field_name="market_protection")
+                if ext.get("market_protection") is not None
+                else None
+            )
+            autoslice = (
+                parse_strict_bool(ext["autoslice"], field_name="autoslice")
+                if ext.get("autoslice") is not None
+                else None
+            )
+            disc_qty = (
+                parse_strict_int(
+                    ext["disclosed_quantity"],
+                    field_name="disclosed_quantity",
+                    min_value=0,
+                    max_value=shares_int,
+                )
+                if ext.get("disclosed_quantity") is not None
+                else None
+            )
+            ice_legs = (
+                parse_strict_int(
+                    ext["iceberg_legs"],
+                    field_name="iceberg_legs",
+                    min_value=2,
+                    max_value=10,
+                )
+                if ext.get("iceberg_legs") is not None
+                else None
+            )
+            ice_qty = (
+                parse_strict_int(
+                    ext["iceberg_quantity"],
+                    field_name="iceberg_quantity",
+                    min_value=1,
+                )
+                if ext.get("iceberg_quantity") is not None
+                else None
+            )
+            if ice_qty is not None and ice_qty >= shares_int:
+                raise ContractError(
+                    f"[ZERODHA] iceberg_quantity ({ice_qty}) must be < "
+                    f"total quantity ({shares_int})"
+                )
+            if variety == "iceberg" and (ice_legs is None or ice_qty is None):
+                raise ContractError(
+                    "[ZERODHA] variety='iceberg' requires iceberg_legs (2..10) and "
+                    "0 < iceberg_quantity < quantity"
+                )
+        except ContractError as exc:
+            return self._reject(grant, native_id, "InputException", exc)
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -801,22 +873,12 @@ class ZerodhaDirectWriteProvider:
                     else None,
                     validity=validity,
                     validity_ttl=val_ttl,
-                    disclosed_quantity=(
-                        int(ext["disclosed_quantity"])
-                        if ext.get("disclosed_quantity") is not None
-                        else None
-                    ),
+                    disclosed_quantity=disc_qty,
                     tag=tag_str or None,
                     market_protection=mkt_prot,
                     autoslice=autoslice,
-                    iceberg_legs=(
-                        int(ext["iceberg_legs"]) if ext.get("iceberg_legs") is not None else None
-                    ),
-                    iceberg_quantity=(
-                        int(ext["iceberg_quantity"])
-                        if ext.get("iceberg_quantity") is not None
-                        else None
-                    ),
+                    iceberg_legs=ice_legs,
+                    iceberg_quantity=ice_qty,
                     auction_number=(
                         str(ext["auction_number"])
                         if ext.get("auction_number") is not None
@@ -1007,6 +1069,25 @@ class ZerodhaDirectWriteProvider:
             .lower()
         )
 
+        try:
+            val_ttl_amend = (
+                parse_strict_int(ext["validity_ttl"], field_name="validity_ttl", min_value=1)
+                if ext.get("validity_ttl") is not None
+                else None
+            )
+            disc_amend = (
+                parse_strict_int(
+                    ext["new_disclosed_quantity"],
+                    field_name="new_disclosed_quantity",
+                    min_value=0,
+                    max_value=shares_int,
+                )
+                if ext.get("new_disclosed_quantity") is not None
+                else None
+            )
+        except ContractError as exc:
+            return self._reject(grant, native_id, "InputException", exc)
+
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.modify_order(
@@ -1027,14 +1108,8 @@ class ZerodhaDirectWriteProvider:
                     validity=(
                         str(ext["validity"]).strip().upper() if ext.get("validity") else None
                     ),
-                    validity_ttl=(
-                        int(ext["validity_ttl"]) if ext.get("validity_ttl") is not None else None
-                    ),
-                    disclosed_quantity=(
-                        int(ext["new_disclosed_quantity"])
-                        if ext.get("new_disclosed_quantity") is not None
-                        else None
-                    ),
+                    validity_ttl=val_ttl_amend,
+                    disclosed_quantity=disc_amend,
                     parent_order_id=(
                         str(ext["parent_order_id"]).strip() if ext.get("parent_order_id") else None
                     ),
