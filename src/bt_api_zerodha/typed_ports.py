@@ -18,6 +18,7 @@ Implements all 6 neutral L0 provider ports from `bt_api_base.contracts.ports`:
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,9 +29,14 @@ from bt_api_base.contracts.ports import (
     MarketStreamPort,
     OrderPositionEvidencePort,
 )
+from bt_api_base.exceptions import RequestFailedError
 
 from bt_api_zerodha.environment import parse_zerodha_environment
-from bt_api_zerodha.errors import is_zerodha_payload_success
+from bt_api_zerodha.errors import (
+    classify_zerodha_error,
+    extract_zerodha_error_from_exception,
+    is_zerodha_payload_success,
+)
 from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
 from bt_api_zerodha.symbol_codec import ZerodhaSymbolCodec
 from bt_api_zerodha.websocket import ZerodhaMarketStream
@@ -70,52 +76,62 @@ class ZerodhaAccountSessionAdapter(AccountSessionPort):
 
     def __init__(self, feed: ZerodhaRequestDataStock) -> None:
         self._feed = feed
+        self._lock = threading.RLock()
         self._generation = 1
         self._verified_ok = False
 
     def bump_generation(self) -> int:
-        self._generation += 1
-        self._verified_ok = False
-        return self._generation
+        with self._lock:
+            self._generation += 1
+            self._verified_ok = False
+            return self._generation
 
     def session_generation(self) -> int:
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def refresh_and_bump(self) -> bool:
         """Renew `access_token` via `POST /session/refresh_token` (when available) and bump gen."""
         if self._feed.is_closed or not self._feed.has_refresh_token():
-            self._verified_ok = False
+            with self._lock:
+                self._verified_ok = False
             return False
         try:
             resp = self._feed.renew_access_token()
             raw = resp.get_input_data()
             ok = is_zerodha_payload_success(raw)
-            if ok:
-                self._generation += 1
-            self._verified_ok = ok
+            with self._lock:
+                if ok:
+                    self._generation += 1
+                self._verified_ok = ok
             return ok
         except Exception:
-            self._verified_ok = False
+            with self._lock:
+                self._verified_ok = False
             return False
 
     def verify_once(self) -> bool:
         if self._feed.is_closed or not self._feed.has_credentials():
-            self._verified_ok = False
+            with self._lock:
+                self._verified_ok = False
             return False
         try:
             resp = self._feed.get_profile()
             raw = resp.get_input_data()
             ok, _uid = _is_valid_zerodha_profile_data(raw)
-            self._verified_ok = ok
+            with self._lock:
+                self._verified_ok = ok
             return ok
         except Exception:
-            self._verified_ok = False
+            with self._lock:
+                self._verified_ok = False
             return False
 
     def is_ready(self) -> bool:
         if self._feed.is_closed or not self._feed.has_credentials():
             return False
-        return self._verified_ok
+        with self._lock:
+            return self._verified_ok
 
 
 class ZerodhaMarketSessionAdapter(MarketSessionProviderPort):
@@ -131,35 +147,50 @@ class ZerodhaMarketSessionAdapter(MarketSessionProviderPort):
         self._feed = feed
         self._stream = stream
         self._probe_symbol = probe_symbol
+        self._lock = threading.RLock()
         self._paid_access_denied = False
         self._denied_for_token: str | None = None
 
     def verify_paid_market_data_access(self) -> bool:
-        """Probe `GET /quote/ltp`; latches denial when Personal plan returns PermissionException."""
+        """Probe `GET /quote/ltp`; latches denial ONLY on explicit PermissionException."""
         if self._feed.is_closed or not self._feed.has_credentials():
             return False
         cur_tok = self._feed.access_token
+        perm_denied = False
         try:
             resp = self._feed.get_quote([self._probe_symbol], mode="ltp")
-            ok = is_zerodha_payload_success(resp.get_input_data())
+            raw = resp.get_input_data()
+            ok = is_zerodha_payload_success(raw)
+            if not ok and isinstance(raw, Mapping):
+                classified = classify_zerodha_error(raw, binding=self._feed.credential_binding)
+                perm_denied = bool(classified is not None and classified.is_permission_error)
+        except RequestFailedError as req_exc:
+            ok = False
+            extracted = extract_zerodha_error_from_exception(
+                req_exc, binding=self._feed.credential_binding
+            )
+            perm_denied = bool(extracted is not None and extracted.is_permission_error)
         except Exception:
             ok = False
-        if ok:
-            self._paid_access_denied = False
-            self._denied_for_token = None
-            return True
-        self._paid_access_denied = True
-        self._denied_for_token = cur_tok
-        return False
+        with self._lock:
+            if ok:
+                self._paid_access_denied = False
+                self._denied_for_token = None
+                return True
+            if perm_denied:
+                self._paid_access_denied = True
+                self._denied_for_token = cur_tok
+            return False
 
     def is_market_ready(self) -> bool:
         if self._feed.is_closed:
             return False
-        if self._paid_access_denied:
-            if self._feed.access_token == self._denied_for_token:
-                return False
-            self._paid_access_denied = False
-            self._denied_for_token = None
+        with self._lock:
+            if self._paid_access_denied:
+                if self._feed.access_token == self._denied_for_token:
+                    return False
+                self._paid_access_denied = False
+                self._denied_for_token = None
         if self._stream is not None and self._stream.is_healthy:
             return True
         return self._feed.is_connected() and self._feed.has_credentials()

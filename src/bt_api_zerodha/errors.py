@@ -80,12 +80,18 @@ _SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)(authorization[\"'\s:=]+(?:token|bearer)\s+)([^\s\"',}&]+)"),
-    re.compile(r"(?i)(\btoken\s+[A-Za-z0-9_-]{4,64}:)([^\s\"',}&]+)"),
+    re.compile(
+        r"(?i)(authorization(?:[\"'\s:=]|%3[aAdD]|%20)+(?:token|bearer)(?:\s|%20)+)"
+        r"((?:(?!%26|%22|%27)[^\s\"',}&])+)"
+    ),
+    re.compile(
+        r"(?i)(\btoken(?:\s|%20)+[A-Za-z0-9_-]{4,64}(?::|%3[aA]))"
+        r"((?:(?!%26|%22|%27)[^\s\"',}&])+)"
+    ),
     re.compile(
         r"(?i)(api_key|api_secret|access_token|request_token|refresh_token|"
         r"public_token|enctoken|checksum|password|secret)"
-        r"([\"'\s:=]+)([^\s\"',}&]+)"
+        r"((?:[\"'\s:=]|%3[dD])+)((?:(?!%26|%22|%27)[^\s\"',}&])+)"
     ),
 )
 

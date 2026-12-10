@@ -1013,3 +1013,149 @@ def test_ocr07_negative_net_margin_clamping_numeric_fill_cursor_and_timestamp_pa
     dt_time_only = parse_zerodha_timestamp_utc("09:24:25")
     dt_in_ist = dt_time_only.astimezone(ist)
     assert (dt_in_ist.hour, dt_in_ist.minute, dt_in_ist.second) == (9, 24, 25)
+
+
+# ── OCR-08: WS Interruptible Stop, Error Redaction, %3D Secret Scrub & Transient Probe ──
+def test_ocr08_ws_interruptible_stop_error_redaction_and_transient_probe_resilience() -> None:
+    import json
+    import sys
+    import threading
+    import time
+    import types
+    import uuid
+
+    from bt_api_base.adapter.security import CredentialBinding
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.errors import redact_zerodha_sensitive_data
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.typed_ports import create_zerodha_market_session_port
+    from bt_api_zerodha.websocket import ZerodhaMarketStream
+
+    key_id = f"k8_{uuid.uuid4().hex[:10]}"
+    sec_id = f"s8_{uuid.uuid4().hex[:12]}"
+    acc_id = f"a8_{uuid.uuid4().hex[:16]}"
+    req_tok = f"rt8_{uuid.uuid4().hex[:14]}"
+
+    # 1. URL percent-encoded query secrets (%3D...%26) MUST be redacted
+    encoded_trace = (
+        f"callback%3Frequest_token%3D{req_tok}%26status%3Dsuccess%26access_token%3D{acc_id}%26v%3D3"
+    )
+    scrubbed = redact_zerodha_sensitive_data(encoded_trace)
+    assert req_tok not in scrubbed
+    assert acc_id not in scrubbed
+    assert "status%3Dsuccess" in scrubbed
+
+    # 2. ZerodhaMarketStream redacts last_error, raises ContractError on bad JSON, & stops fast
+    binding = CredentialBinding(
+        venue="ZERODHA",
+        api_key=key_id,
+        api_secret=sec_id,
+        extra_secrets={"access_token": acc_id},
+    )
+    ws_stream = ZerodhaMarketStream(credential_binding=binding)
+    ws_stream.start()
+
+    with pytest.raises(ContractError, match="Malformed Kite WS JSON"):
+        ws_stream.handle_raw_frame("{not-valid-json")
+
+    ws_stream.handle_raw_frame(
+        json.dumps({"type": "error", "data": f"Handshake failed access_token={acc_id}"})
+    )
+    assert ws_stream.recovery_required is True
+    assert ws_stream.last_error is not None
+    assert acc_id not in ws_stream.last_error
+
+    # Verify stop() interrupts reconnect backoff sleep immediately (< 0.5s, not 2.0s)
+    entered_backoff = threading.Event()
+    fake_ws_mod = types.ModuleType("websocket")
+
+    def _fail_connect(*_args: object, **_kwargs: object) -> object:
+        entered_backoff.set()
+        raise RuntimeError(f"Dial failed access_token%3D{acc_id}%26v%3D3")
+
+    fake_ws_mod.create_connection = _fail_connect  # type: ignore[attr-defined]
+    prev_mod = sys.modules.get("websocket")
+    sys.modules["websocket"] = fake_ws_mod
+    net_stream = ZerodhaMarketStream(
+        credential_binding=binding,
+        connect_network=True,
+    )
+    try:
+        net_stream.start()
+        assert entered_backoff.wait(timeout=1.5) is True
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        net_stream.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8
+        assert net_stream.last_error is not None
+        assert acc_id not in net_stream.last_error
+    finally:
+        net_stream.stop()
+        if prev_mod is None:
+            sys.modules.pop("websocket", None)
+        else:
+            sys.modules["websocket"] = prev_mod
+
+    # 3. Transient HTTP 429 or 502 on /quote/ltp MUST NOT latch _paid_access_denied
+    probe_mode = "429"
+
+    def _probe_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/quote/ltp":
+            if probe_mode == "429":
+                return httpx.Response(
+                    429,
+                    json={
+                        "status": "error",
+                        "error_type": "TooManyRequests",
+                        "message": "Too many requests",
+                    },
+                )
+            if probe_mode == "502":
+                return httpx.Response(
+                    502,
+                    json={
+                        "status": "error",
+                        "error_type": "NetworkException",
+                        "message": "OMS gateway blip",
+                    },
+                )
+            if probe_mode == "403_perm":
+                return httpx.Response(
+                    403,
+                    json={
+                        "status": "error",
+                        "error_type": "PermissionException",
+                        "message": "Insufficient permission for Personal plan",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"status": "success", "data": {"NSE:INFY": {"last_price": 1548.5}}},
+            )
+        return httpx.Response(200, json={"status": "success", "data": {}})
+
+    with ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=key_id,
+        api_secret=sec_id,
+        access_token=acc_id,
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_probe_handler),
+    ) as feed:
+        mkt_port = create_zerodha_market_session_port(feed)
+        assert mkt_port.verify_paid_market_data_access() is False
+        assert mkt_port.is_market_ready() is True
+
+        probe_mode = "502"
+        assert mkt_port.verify_paid_market_data_access() is False
+        assert mkt_port.is_market_ready() is True
+
+        probe_mode = "403_perm"
+        assert mkt_port.verify_paid_market_data_access() is False
+        assert mkt_port.is_market_ready() is False
+
+        probe_mode = "200"
+        assert mkt_port.verify_paid_market_data_access() is True
+        assert mkt_port.is_market_ready() is True

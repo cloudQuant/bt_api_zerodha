@@ -64,6 +64,7 @@ from bt_api_base.contracts.ports import MarketStreamPort
 from bt_api_zerodha.auth import build_kite_ws_url
 from bt_api_zerodha.containers import ZerodhaOrderBookData, ZerodhaTickerData
 from bt_api_zerodha.environment import LIVE_WS_URL
+from bt_api_zerodha.errors import redact_zerodha_sensitive_data
 from bt_api_zerodha.symbol_codec import (
     InstrumentTokenRegistry,
     ZerodhaSymbolCodec,
@@ -691,9 +692,15 @@ class ZerodhaMarketStream(MarketStreamPort):
             self._started = False
             conn = self._ws_conn
             self._ws_conn = None
+            thread = self._ws_thread
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        with self._lock:
+            if self._ws_thread is thread and (thread is None or not thread.is_alive()):
+                self._ws_thread = None
 
     def _emit_wire(self, message: str) -> None:
         with self._lock:
@@ -821,13 +828,21 @@ class ZerodhaMarketStream(MarketStreamPort):
             text = raw.strip()
             if not text:
                 return ()
-            obj = json.loads(text)
+            try:
+                obj = json.loads(text)
+            except Exception as exc:
+                safe_err = redact_zerodha_sensitive_data(str(exc), self._binding)
+                raise ContractError(
+                    f"[ZERODHA] Malformed Kite WS JSON text frame: {safe_err}"
+                ) from None
             if not isinstance(obj, Mapping):
                 return ()
             msg_type = str(obj.get("type") or "").strip().lower()
             if msg_type == "error":
+                raw_err = str(obj.get("data") or "Kite WebSocket error")
+                safe_err = redact_zerodha_sensitive_data(raw_err, self._binding)
                 with self._lock:
-                    self._last_error = str(obj.get("data") or "Kite WebSocket error")
+                    self._last_error = safe_err
                     self._recovery_required = True
                 return ()
             if msg_type == "order" and isinstance(obj.get("data"), Mapping):
@@ -1001,11 +1016,14 @@ class ZerodhaMarketStream(MarketStreamPort):
                     raw = ws.recv()
                     if raw is not None:
                         self.handle_raw_frame(raw)
-            except Exception:
+            except Exception as exc:
                 if not self._stop_event.is_set():
+                    safe_err = redact_zerodha_sensitive_data(str(exc), self._binding)
                     with self._lock:
+                        self._last_error = safe_err
                         self._recovery_required = True
-                    time.sleep(min(backoff, 60.0))
+                    if self._stop_event.wait(min(backoff, 60.0)):
+                        break
                     backoff = min(backoff * 2.0, 60.0)
             finally:
                 with self._lock:
