@@ -149,24 +149,39 @@ def parse_zerodha_environment(
     return "paper"
 
 
+_ALLOWED_LIVE_ENDPOINT_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.kite.trade",
+        "ws.kite.trade",
+        "kite.zerodha.com",
+    }
+)
+
+
 def validate_environment_url(
     environment: ZerodhaEnvironment,
     url: str,
     *,
     label: str = "rest_base_url",
+    allow_custom_host: bool = False,
 ) -> str:
-    """Ensure a configured URL matches `environment` without cross-wiring `paper` to live Kite."""
-    cleaned = str(url or "").strip().rstrip("/")
+    """Ensure a configured URL matches `environment` without leaking credentials or cross-wiring."""
+    raw_str = str(url if url is not None else "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        raise ContractError(f"[ZERODHA] {label} contains illegal control characters")
+    cleaned = raw_str.strip().rstrip("/")
     if not cleaned:
         raise ContractError(f"[ZERODHA] {label} must not be empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ContractError(f"[ZERODHA] {label} contains illegal control characters")
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme not in {"https", "wss", "http", "ws"} or not host:
         raise ContractError(f"[ZERODHA] Invalid {label} URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[ZERODHA] {label} must not embed userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise ContractError(f"[ZERODHA] {label} base URL must not contain query or fragment")
     if scheme in {"http", "ws"} and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(
             f"[ZERODHA] Non-TLS {label} {url!r} is forbidden outside local test hosts"
@@ -180,6 +195,11 @@ def validate_environment_url(
             f"[ZERODHA] Environment 'paper' only allows local mock hosts "
             f"{sorted(_LOCAL_MOCK_HOSTS)}, got {host!r}"
         )
+    if environment == "live" and not allow_custom_host and host not in _ALLOWED_LIVE_ENDPOINT_HOSTS:
+        raise ContractError(
+            f"[ZERODHA] Untrusted live {label} host {host!r}; official Kite hosts are "
+            f"{sorted(_ALLOWED_LIVE_ENDPOINT_HOSTS)} (set allow_custom_host=True to override)"
+        )
     return cleaned
 
 
@@ -189,6 +209,7 @@ def resolve_endpoint_profile(
     custom_rest_url: str | None = None,
     custom_login_url: str | None = None,
     custom_ws_url: str | None = None,
+    allow_custom_host: bool = False,
 ) -> ZerodhaEndpointProfile:
     """Resolve and validate the complete Kite Connect v3 URL set for `environment`."""
     if environment == "live":
@@ -201,19 +222,32 @@ def resolve_endpoint_profile(
         ws_url = PAPER_MOCK_WS_URL
 
     if custom_rest_url is not None and custom_rest_url.strip():
-        rest_url = validate_environment_url(environment, custom_rest_url, label="custom_rest_url")
+        rest_url = validate_environment_url(
+            environment,
+            custom_rest_url,
+            label="custom_rest_url",
+            allow_custom_host=allow_custom_host,
+        )
     else:
         rest_url = validate_environment_url(environment, rest_url, label="rest_base_url")
 
     if custom_login_url is not None and custom_login_url.strip():
         login_url = validate_environment_url(
-            environment, custom_login_url, label="custom_login_url"
+            environment,
+            custom_login_url,
+            label="custom_login_url",
+            allow_custom_host=allow_custom_host,
         )
     else:
         login_url = validate_environment_url(environment, login_url, label="login_url")
 
     if custom_ws_url is not None and custom_ws_url.strip():
-        ws_url = validate_environment_url(environment, custom_ws_url, label="custom_ws_url")
+        ws_url = validate_environment_url(
+            environment,
+            custom_ws_url,
+            label="custom_ws_url",
+            allow_custom_host=allow_custom_host,
+        )
     else:
         ws_url = validate_environment_url(environment, ws_url, label="ws_url")
 

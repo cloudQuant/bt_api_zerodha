@@ -98,7 +98,8 @@ def validate_no_control_chars(value: str, *, field_name: str) -> str:
 
 def validate_api_key(raw_api_key: str) -> str:
     """Validate Kite Connect `api_key` format (4..64 alphanumeric/`_`/`-` chars, no colons)."""
-    cleaned = validate_no_control_chars(str(raw_api_key or "").strip(), field_name="api_key")
+    raw = validate_no_control_chars(str(raw_api_key or ""), field_name="api_key")
+    cleaned = raw.strip()
     if not cleaned:
         raise ContractError("[ZERODHA] api_key must not be empty")
     if not _API_KEY_RE.match(cleaned):
@@ -109,7 +110,8 @@ def validate_api_key(raw_api_key: str) -> str:
 
 
 def _strip_token_prefix(raw_token: str) -> str:
-    cleaned = validate_no_control_chars(str(raw_token or "").strip(), field_name="access_token")
+    raw = validate_no_control_chars(str(raw_token or ""), field_name="access_token")
+    cleaned = raw.strip()
     while cleaned.lower().startswith("token "):
         cleaned = cleaned[6:].strip()
     return cleaned
@@ -142,7 +144,8 @@ def validate_credentials(
             )
         derived_key, pure_token = parts[0].strip(), parts[1].strip()
 
-    eff_key_raw = str(api_key or "").strip()
+    raw_key_input = validate_no_control_chars(str(api_key or ""), field_name="api_key")
+    eff_key_raw = raw_key_input.strip()
     if eff_key_raw and derived_key and eff_key_raw != derived_key:
         raise ContractError(
             "[ZERODHA] Conflicting api_key between explicit api_key and 'api_key:access_token'"
@@ -171,8 +174,8 @@ def resolve_base_url(
 def extract_zerodha_credentials(kwargs: dict[str, Any]) -> CredentialBinding:
     """Extract and scrub all Zerodha Kite Connect v3 credential slots from mutable `kwargs`."""
     binding = extract_credentials_from_kwargs("ZERODHA", kwargs, ZERODHA_CREDENTIAL_SLOTS)
-    raw_access = str(binding.extra_secrets.get("access_token") or "").strip()
-    if raw_access:
+    raw_access = str(binding.extra_secrets.get("access_token") or "")
+    if raw_access.strip():
         stripped = _strip_token_prefix(raw_access)
         if ":" in stripped and not binding.api_key:
             lhs, rhs = stripped.split(":", 1)
@@ -190,10 +193,31 @@ def extract_zerodha_credentials(kwargs: dict[str, Any]) -> CredentialBinding:
     return binding
 
 
+def _resolve_binding_api_key(binding: CredentialBinding | None) -> str:
+    if binding is None:
+        return ""
+    val = binding.api_key or getattr(binding, "public_key", None) or ""
+    return str(val)
+
+
+def _resolve_binding_api_secret(binding: CredentialBinding | None) -> str:
+    if binding is None:
+        return ""
+    val = binding.api_secret or getattr(binding, "private_key", None) or ""
+    return str(val)
+
+
 def _get_extra_secret(binding: CredentialBinding | None, key: str) -> str:
     if binding is None:
         return ""
-    return str(binding.extra_secrets.get(key) or "").strip()
+    val = binding.extra_secrets.get(key)
+    if not val and key == "access_token":
+        for alias in ("kite_access_token", "auth_token", "token"):
+            cand = binding.extra_secrets.get(alias)
+            if cand:
+                val = cand
+                break
+    return str(val or "")
 
 
 def has_usable_kite_session(binding: CredentialBinding | None) -> bool:
@@ -201,10 +225,10 @@ def has_usable_kite_session(binding: CredentialBinding | None) -> bool:
     if binding is None:
         return False
     raw_access = _get_extra_secret(binding, "access_token")
-    if not raw_access:
+    if not raw_access.strip():
         return False
     try:
-        validate_credentials(api_key=binding.api_key, access_token=raw_access)
+        validate_credentials(api_key=_resolve_binding_api_key(binding), access_token=raw_access)
     except ContractError:
         return False
     return True
@@ -212,13 +236,18 @@ def has_usable_kite_session(binding: CredentialBinding | None) -> bool:
 
 def has_refreshable_kite_session(binding: CredentialBinding | None) -> bool:
     """Return True iff `binding` holds `api_key`, `api_secret`, and `refresh_token`."""
-    if binding is None or not binding.api_key or not binding.api_secret:
+    raw_key = _resolve_binding_api_key(binding)
+    raw_sec = _resolve_binding_api_secret(binding)
+    raw_ref = _get_extra_secret(binding, "refresh_token")
+    if binding is None or not raw_key or not raw_sec or not raw_ref.strip():
         return False
     try:
-        validate_api_key(binding.api_key)
+        validate_api_key(raw_key)
+        validate_no_control_chars(raw_sec, field_name="api_secret")
+        validate_no_control_chars(raw_ref, field_name="refresh_token")
     except ContractError:
         return False
-    return bool(binding.api_secret.strip() and _get_extra_secret(binding, "refresh_token"))
+    return bool(raw_sec.strip())
 
 
 def build_kite_login_url(
@@ -242,16 +271,16 @@ def build_kite_login_url(
         if isinstance(redirect_params, Mapping):
             encoded_rp = urlencode(
                 {
-                    validate_no_control_chars(str(k).strip(), field_name="redirect_param_key"): (
-                        validate_no_control_chars(str(v).strip(), field_name="redirect_param_val")
+                    validate_no_control_chars(str(k), field_name="redirect_param_key").strip(): (
+                        validate_no_control_chars(str(v), field_name="redirect_param_val").strip()
                     )
                     for k, v in redirect_params.items()
                 }
             )
         else:
             encoded_rp = validate_no_control_chars(
-                str(redirect_params).strip(), field_name="redirect_params"
-            )
+                str(redirect_params), field_name="redirect_params"
+            ).strip()
         if encoded_rp:
             query["redirect_params"] = encoded_rp
     return f"{profile.login_url}?{urlencode(query)}"
@@ -259,7 +288,7 @@ def build_kite_login_url(
 
 def extract_request_token_from_redirect(redirect_url: str) -> dict[str, str]:
     """Extract and validate `request_token` from the OAuth callback URL after Kite login."""
-    raw = validate_no_control_chars(str(redirect_url or "").strip(), field_name="redirect_url")
+    raw = validate_no_control_chars(str(redirect_url or ""), field_name="redirect_url").strip()
     if not raw:
         raise ContractError("[ZERODHA] redirect_url must not be empty")
     parsed = urlparse(raw)
@@ -271,7 +300,10 @@ def extract_request_token_from_redirect(redirect_url: str) -> dict[str, str]:
         raise ContractError(f"[ZERODHA] Kite OAuth redirect reported failure status: {msg}")
 
     req_vals = qs.get("request_token") or []
-    req_tok = str(req_vals[0]).strip() if req_vals else ""
+    raw_req = (
+        validate_no_control_chars(str(req_vals[0]), field_name="request_token") if req_vals else ""
+    )
+    req_tok = raw_req.strip()
     if not req_tok or not _TOKEN_RE.match(req_tok):
         raise ContractError(
             "[ZERODHA] Missing or malformed 'request_token' in Kite OAuth redirect URL"
@@ -280,10 +312,10 @@ def extract_request_token_from_redirect(redirect_url: str) -> dict[str, str]:
     out: dict[str, str] = {"request_token": req_tok}
     action_vals = qs.get("action") or []
     if action_vals and str(action_vals[0]).strip():
-        out["action"] = validate_no_control_chars(str(action_vals[0]).strip(), field_name="action")
+        out["action"] = validate_no_control_chars(str(action_vals[0]), field_name="action").strip()
     type_vals = qs.get("type") or []
     if type_vals and str(type_vals[0]).strip():
-        out["type"] = validate_no_control_chars(str(type_vals[0]).strip(), field_name="type")
+        out["type"] = validate_no_control_chars(str(type_vals[0]), field_name="type").strip()
     return out
 
 
@@ -300,8 +332,8 @@ def compute_kite_checksum(
     - `POST /session/refresh_token` where `token = refresh_token`
     """
     clean_key = validate_api_key(api_key)
-    clean_tok = validate_no_control_chars(str(token or "").strip(), field_name="token")
-    clean_sec = validate_no_control_chars(str(api_secret or "").strip(), field_name="api_secret")
+    clean_tok = validate_no_control_chars(str(token or ""), field_name="token").strip()
+    clean_sec = validate_no_control_chars(str(api_secret or ""), field_name="api_secret").strip()
     if not clean_tok or not _TOKEN_RE.match(clean_tok):
         raise ContractError("[ZERODHA] Invalid request_token / refresh_token for checksum")
     if len(clean_sec) < 4:
@@ -355,11 +387,11 @@ def compute_postback_checksum(
     api_secret: str,
 ) -> str:
     """Compute official Postback checksum: `SHA256(order_id + order_timestamp + api_secret)`."""
-    oid = validate_no_control_chars(str(order_id or "").strip(), field_name="order_id")
+    oid = validate_no_control_chars(str(order_id or ""), field_name="order_id").strip()
     ots = validate_no_control_chars(
-        str(order_timestamp or "").strip(), field_name="order_timestamp"
-    )
-    sec = validate_no_control_chars(str(api_secret or "").strip(), field_name="api_secret")
+        str(order_timestamp or ""), field_name="order_timestamp"
+    ).strip()
+    sec = validate_no_control_chars(str(api_secret or ""), field_name="api_secret").strip()
     if not oid or not ots or not sec:
         raise ContractError(
             "[ZERODHA] order_id, order_timestamp, and api_secret are required for postback checksum"
@@ -373,9 +405,14 @@ def verify_postback_checksum(
     api_secret: str,
 ) -> bool:
     """Verify incoming Kite Postback WebHook JSON payload using constant-time SHA-256 comparison."""
-    received = str(payload.get("checksum") or "").strip().lower()
-    oid = str(payload.get("order_id") or "").strip()
-    ots = str(payload.get("order_timestamp") or "").strip()
+    raw_rec = str(payload.get("checksum") or "")
+    raw_oid = str(payload.get("order_id") or "")
+    raw_ots = str(payload.get("order_timestamp") or "")
+    if any(_CONTROL_CHAR_RE.search(s) for s in (raw_rec, raw_oid, raw_ots, str(api_secret or ""))):
+        return False
+    received = raw_rec.strip().lower()
+    oid = raw_oid.strip()
+    ots = raw_ots.strip()
     if not received or not oid or not ots or not str(api_secret or "").strip():
         return False
     try:
@@ -407,15 +444,17 @@ def build_kite_headers(
             raise ContractError("[ZERODHA] Missing CredentialBinding for authenticated request")
         raw_access = _get_extra_secret(binding, "access_token")
         clean_key, clean_token = validate_credentials(
-            api_key=binding.api_key,
+            api_key=_resolve_binding_api_key(binding),
             access_token=raw_access,
         )
         headers["Authorization"] = f"token {clean_key}:{clean_token}"
 
     if extra_headers:
         for k, v in extra_headers.items():
-            ck = validate_no_control_chars(str(k).strip(), field_name="header_name")
-            cv = validate_no_control_chars(str(v).strip(), field_name=ck)
+            ck = validate_no_control_chars(str(k), field_name="header_name").strip()
+            cv = validate_no_control_chars(str(v), field_name=ck or "header_value").strip()
+            if not ck:
+                raise ContractError("[ZERODHA] Header name must not be empty")
             headers[ck] = cv
     return headers
 
@@ -435,18 +474,20 @@ def build_kite_ws_url(
         raise ContractError("[ZERODHA] WebSocket connection requires CredentialBinding")
     raw_access = _get_extra_secret(binding, "access_token")
     clean_key, clean_token = validate_credentials(
-        api_key=binding.api_key,
+        api_key=_resolve_binding_api_key(binding),
         access_token=raw_access,
     )
-    base = validate_no_control_chars(
-        str(ws_base_url or "").strip().rstrip("/"), field_name="ws_url"
+    base = (
+        validate_no_control_chars(str(ws_base_url or ""), field_name="ws_url").strip().rstrip("/")
     )
     params: dict[str, str] = {
         "api_key": clean_key,
         "access_token": clean_token,
     }
-    if uid is not None and str(uid).strip():
-        params["uid"] = validate_no_control_chars(str(uid).strip(), field_name="uid")
+    if uid is not None:
+        clean_uid = validate_no_control_chars(str(uid), field_name="uid").strip()
+        if clean_uid:
+            params["uid"] = clean_uid
     sep = "&" if "?" in base else "?"
     return f"{base}{sep}{urlencode(params)}"
 

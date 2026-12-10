@@ -20,6 +20,7 @@ Fixes legacy `exchange_data.py` defects:
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import unquote
 
 from bt_api_base.adapter.transport import PayloadEncoding
 from bt_api_base.containers.exchanges.exchange_data import ExchangeData
@@ -184,13 +185,50 @@ class ZerodhaExchangeData(ExchangeData):
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
         return enc
 
+    @staticmethod
+    def _sanitize_path_segment(name: str, value: Any) -> str:
+        if value is None or isinstance(value, bool):
+            raise ContractError(f"[ZERODHA] Invalid REST path parameter {name}={value!r}")
+        raw = str(value)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            raise ContractError(
+                f"[ZERODHA] REST path parameter {name!r} contains control characters"
+            )
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ContractError(f"[ZERODHA] REST path parameter {name!r} must not be empty")
+        unquoted = unquote(cleaned)
+        for candidate in (cleaned, unquoted):
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+                raise ContractError(
+                    f"[ZERODHA] Encoded control character in REST path parameter {name!r}"
+                )
+            if (
+                candidate in {".", ".."}
+                or ".." in candidate
+                or any(sep in candidate for sep in ("/", "\\", "?", "#", "{", "}"))
+            ):
+                raise ContractError(
+                    f"[ZERODHA] Illegal path traversal or delimiter in {name}={value!r}"
+                )
+        return cleaned
+
     def get_rest_path(self, key: str, **params: Any) -> str:
         path = self.rest_paths.get(key)
         if not path:
             raise ContractError(f"[{self.exchange_name}] Unknown REST endpoint key {key!r}")
-        if params:
-            return path.format(**params)
-        return path
+        clean_params = {k: self._sanitize_path_segment(k, v) for k, v in params.items()}
+        try:
+            formatted = path.format(**clean_params) if clean_params else path
+        except KeyError as exc:
+            raise ContractError(
+                f"[{self.exchange_name}] Missing required path parameter {exc} for {key!r}"
+            ) from exc
+        if "{" in formatted or "}" in formatted:
+            raise ContractError(
+                f"[{self.exchange_name}] Unformatted path placeholder in {formatted!r} for {key!r}"
+            )
+        return formatted
 
     def get_rest_url(self, key: str, **params: str) -> tuple[str, str]:
         method = self.get_rest_method(key)

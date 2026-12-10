@@ -100,15 +100,31 @@ __all__ = [
 ]
 
 
-def _validate_wss_url(url: str) -> str:
-    clean = str(url or "").strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
+_ALLOWED_WSS_HOSTS: frozenset[str] = frozenset(
+    {
+        "ws.kite.trade",
+        "localhost",
+        "127.0.0.1",
+        "mock.kite.local",
+        "test.kite.local",
+    }
+)
+
+
+def _validate_wss_url(url: str, *, allow_custom_host: bool = False) -> str:
+    raw_str = str(url if url is not None else "")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
         raise ContractError("[ZERODHA] WebSocket URL contains illegal control characters")
+    clean = raw_str.strip().rstrip("/")
     parsed = urlparse(clean)
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme not in {"wss", "ws"} or not host:
         raise ContractError(f"[ZERODHA] Invalid WebSocket URL {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError("[ZERODHA] WebSocket URL must not embed userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise ContractError("[ZERODHA] Base WebSocket URL must not contain query or fragment")
     if scheme == "ws" and host not in {
         "localhost",
         "127.0.0.1",
@@ -117,6 +133,11 @@ def _validate_wss_url(url: str) -> str:
     }:
         raise ContractError(
             f"[ZERODHA] Non-TLS ws:// URL is forbidden outside local test hosts: {url!r}"
+        )
+    if not allow_custom_host and host not in _ALLOWED_WSS_HOSTS:
+        raise ContractError(
+            f"[ZERODHA] Untrusted Kite WebSocket host {host!r}; allowed hosts are "
+            f"{sorted(_ALLOWED_WSS_HOSTS)} (set allow_custom_wss_host=True to override)"
         )
     return clean
 
@@ -496,11 +517,14 @@ class ZerodhaMarketStream(MarketStreamPort):
         session_generation: int = 1,
         max_buffer_size: int = 4096,
         connect_network: bool = False,
+        allow_custom_wss_host: bool = False,
         on_send: Callable[[str], None] | None = None,
     ) -> None:
         self.route = str(route or "ZERODHA___STK").strip().upper()
         self.account_id = account_id
-        self.wss_url = _validate_wss_url(wss_url or LIVE_WS_URL)
+        self.wss_url = _validate_wss_url(
+            wss_url or LIVE_WS_URL, allow_custom_host=allow_custom_wss_host
+        )
         self._binding = credential_binding
         self._token_registry = (
             token_registry if token_registry is not None else InstrumentTokenRegistry()
