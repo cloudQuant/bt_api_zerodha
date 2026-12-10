@@ -20,6 +20,8 @@ Replaces legacy fake `transport.py` (which returned a plain dict and made zero H
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import os
 import threading
 import urllib.parse
@@ -30,7 +32,8 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
-from bt_api_base.adapter.security import CredentialBinding, redact_sensitive_text
+from bt_api_base._compat import Self
+from bt_api_base.adapter.security import CredentialBinding
 from bt_api_base.adapter.transport import (
     AsyncHttpEngine,
     EndpointSpec,
@@ -69,12 +72,23 @@ from bt_api_zerodha.auth import (
     validate_no_control_chars,
 )
 from bt_api_zerodha.environment import ZerodhaEndpointProfile, ZerodhaEnvironment
-from bt_api_zerodha.errors import ZerodhaErrorTranslator, is_zerodha_payload_success
+from bt_api_zerodha.errors import (
+    ZerodhaErrorTranslator,
+    is_zerodha_payload_success,
+    redact_zerodha_sensitive_data,
+)
 from bt_api_zerodha.exchange_data import ZerodhaExchangeDataStock
-from bt_api_zerodha.instrument_rules import parse_kite_instruments_csv
+from bt_api_zerodha.instrument_rules import (
+    DEFAULT_MAX_INSTRUMENTS_CSV_BYTES,
+    parse_kite_instruments_csv,
+)
+from bt_api_zerodha.normalization import parse_strict_int
 from bt_api_zerodha.symbol_codec import InstrumentTokenRegistry
 
+DEFAULT_MAX_COMPRESSED_CSV_BYTES = 32 * 1024 * 1024  # 32 MiB compressed wire cap
+
 __all__ = [
+    "DEFAULT_MAX_COMPRESSED_CSV_BYTES",
     "WireEntryTracker",
     "ZerodhaRequestData",
     "build_default_zerodha_rate_limiter",
@@ -86,6 +100,22 @@ class WireEntryTracker:
     """Tracks whether execution entered the HTTP wire call during a single-attempt write."""
 
     entered: bool = False
+
+
+def _validate_timeout_sec(raw_timeout: Any) -> float:
+    if raw_timeout is None or isinstance(raw_timeout, bool):
+        raise ContractError(
+            f"[ZERODHA] timeout_sec must be a finite number > 0, got {raw_timeout!r}"
+        )
+    try:
+        val = float(raw_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            f"[ZERODHA] timeout_sec must be a finite number > 0, got {raw_timeout!r}"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ContractError(f"[ZERODHA] timeout_sec must be finite and > 0, got {raw_timeout!r}")
+    return val
 
 
 def build_default_zerodha_rate_limiter() -> RateLimiter:
@@ -183,6 +213,7 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
         )
         custom_login_url = working_kwargs.pop("custom_login_url", None)
         custom_ws_url = working_kwargs.pop("custom_ws_url", None)
+        allow_custom_host = bool(working_kwargs.pop("allow_custom_host", False))
         allow_env_credentials = bool(working_kwargs.pop("allow_env_credentials", False))
         token_registry = working_kwargs.pop("token_registry", None)
         sync_transport: httpx.BaseTransport | None = working_kwargs.pop("transport", None)
@@ -190,8 +221,16 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             "async_transport", None
         )
         rate_limiter: RateLimiter | None = working_kwargs.pop("rate_limiter", None)
-        timeout_sec = float(working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0)))
-        max_read_retries = int(working_kwargs.pop("max_read_retries", 2))
+
+        raw_timeout = working_kwargs.pop("timeout_sec", working_kwargs.get("timeout", 10.0))
+        timeout_sec = _validate_timeout_sec(raw_timeout)
+        raw_retries = working_kwargs.pop("max_read_retries", 2)
+        max_read_retries = parse_strict_int(
+            raw_retries,
+            field_name="max_read_retries",
+            min_value=0,
+            max_value=10,
+        )
 
         if allow_env_credentials:
             self._populate_env_credentials_if_missing(working_kwargs)
@@ -210,6 +249,7 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
                 custom_rest_url=str(custom_rest_url) if custom_rest_url is not None else None,
                 custom_login_url=str(custom_login_url) if custom_login_url is not None else None,
                 custom_ws_url=str(custom_ws_url) if custom_ws_url is not None else None,
+                allow_custom_host=allow_custom_host,
             )
             self._environment: ZerodhaEnvironment = self._params.environment
             self.paper: bool = self._params.paper
@@ -228,8 +268,13 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             )
             # Official Kite Connect note: "400 orders per minute and 10 orders per second"
             self._orders_per_minute_limiter = SlidingWindowLimiter(interval=60, limit=400)
+            self._timeout_sec = timeout_sec
+            self._max_read_retries = max_read_retries
             self._sync_transport = sync_transport
             self._async_transport = async_transport
+            self._wire_local = threading.local()
+            self._session_lock = threading.RLock()
+            self._async_http_engine: AsyncHttpEngine | None = None
             self.http_engine = HttpEngine(
                 venue="ZERODHA",
                 base_url=self._profile.rest_base_url,
@@ -239,17 +284,6 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
                 binding=self._credential_binding,
                 transport=sync_transport,
             )
-            self.async_http_engine = AsyncHttpEngine(
-                venue="ZERODHA",
-                base_url=self._profile.rest_base_url,
-                timeout_sec=timeout_sec,
-                max_read_retries=max_read_retries,
-                rate_limiter=self._rate_limiter,
-                binding=self._credential_binding,
-                transport=async_transport,
-            )
-            self._wire_local = threading.local()
-            self._session_lock = threading.RLock()
             self._is_closed = False
             self._connected = True
         except BaseException:
@@ -271,6 +305,29 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
         for slot, env_name in env_mapping.items():
             if slot not in target and os.environ.get(env_name, "").strip():
                 target[slot] = os.environ[env_name].strip()
+
+    @property
+    def async_http_engine(self) -> AsyncHttpEngine:
+        """Lazily allocate `AsyncHttpEngine` only when async requests are actually used."""
+        with self._session_lock:
+            if self._is_closed:
+                raise ContractError("[ZERODHA] ZerodhaRequestData is already closed")
+            if self._async_http_engine is None:
+                self._async_http_engine = AsyncHttpEngine(
+                    venue="ZERODHA",
+                    base_url=self._profile.rest_base_url,
+                    timeout_sec=self._timeout_sec,
+                    max_read_retries=self._max_read_retries,
+                    rate_limiter=self._rate_limiter,
+                    binding=self._credential_binding,
+                    transport=self._async_transport,
+                )
+            return self._async_http_engine
+
+    @property
+    def has_async_http_engine(self) -> bool:
+        with self._session_lock:
+            return self._async_http_engine is not None
 
     @property
     def credential_binding(self) -> CredentialBinding:
@@ -299,6 +356,20 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
     @property
     def refresh_token(self) -> str:
         return str(self._credential_binding.extra_secrets.get("refresh_token") or "").strip()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.disconnect()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     def register_instrument_token(self, canonical_symbol: str, instrument_token: int) -> None:
         self._token_registry.register(canonical_symbol, instrument_token)
@@ -336,10 +407,14 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
         super().disconnect()
 
     async def aclose(self) -> None:
-        self._connected = False
-        self._is_closed = True
+        with self._session_lock:
+            self._connected = False
+            self._is_closed = True
+            async_eng = self._async_http_engine
+            self._async_http_engine = None
         self.http_engine.close()
-        await self.async_http_engine.aclose()
+        if async_eng is not None:
+            await async_eng.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
         return {
@@ -538,10 +613,22 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
         path: str,
         *,
         include_authorization: bool = True,
+        max_compressed_bytes: int = DEFAULT_MAX_COMPRESSED_CSV_BYTES,
+        max_decompressed_bytes: int = DEFAULT_MAX_INSTRUMENTS_CSV_BYTES,
     ) -> list[dict[str, str]]:
         """Fetch plain or gzipped CSV endpoints (`/instruments`, `/instruments/:exch`, `/mf/*`)."""
         if self._is_closed:
             raise ContractError("[ZERODHA] ZerodhaRequestData is already closed")
+        max_comp = parse_strict_int(
+            max_compressed_bytes,
+            field_name="max_compressed_bytes",
+            min_value=1,
+        )
+        max_decomp = parse_strict_int(
+            max_decompressed_bytes,
+            field_name="max_decompressed_bytes",
+            min_value=1,
+        )
         if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", path):
             raise UnifiedRateLimitError(
                 venue="ZERODHA",
@@ -559,9 +646,32 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             raise RequestFailedError(
                 venue="ZERODHA",
                 status_code=resp.status_code,
-                message=redact_sensitive_text(resp.text, self._credential_binding),
+                message=redact_zerodha_sensitive_data(resp.text, self._credential_binding),
             )
-        rows = parse_kite_instruments_csv(resp.content)
+        raw_bytes = resp.content
+        if len(raw_bytes) > max_comp:
+            raise ContractError(
+                f"[ZERODHA] CSV wire payload size {len(raw_bytes)}B exceeds "
+                f"max_compressed_bytes ({max_comp}B)"
+            )
+        # Detect HTTP-200 JSON error envelopes (`{"status": "error", ...}`) before CSV parsing
+        if raw_bytes[:2] != b"\x1f\x8b":
+            stripped_bytes = raw_bytes.lstrip()
+            if stripped_bytes.startswith(b"{"):
+                try:
+                    parsed_err = json.loads(stripped_bytes.decode("utf-8"))
+                except Exception:
+                    parsed_err = None
+                if isinstance(parsed_err, Mapping) and not is_zerodha_payload_success(parsed_err):
+                    raise RequestFailedError(
+                        venue="ZERODHA",
+                        status_code=resp.status_code,
+                        message=redact_zerodha_sensitive_data(
+                            json.dumps(dict(parsed_err)),
+                            self._credential_binding,
+                        ),
+                    )
+        rows = parse_kite_instruments_csv(raw_bytes, max_decompressed_bytes=max_decomp)
         for row in rows:
             exch = str(row.get("exchange") or "").strip().upper()
             tsym = str(row.get("tradingsymbol") or "").strip().upper()
@@ -637,7 +747,8 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
                 public_metadata=meta,
             )
             self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
             if extra.get("access_token"):
                 self._token_issued_at_utc = datetime.now(UTC)
 
@@ -736,7 +847,8 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
                 public_metadata=dict(self._credential_binding.public_metadata),
             )
             self.http_engine.binding = self._credential_binding
-            self.async_http_engine.binding = self._credential_binding
+            if self._async_http_engine is not None:
+                self._async_http_engine.binding = self._credential_binding
             self._token_issued_at_utc = None
         return resp
 

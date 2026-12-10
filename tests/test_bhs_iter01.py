@@ -650,3 +650,75 @@ def test_bhs05_ws_frame_size_cap_aba_dedup_preservation_and_reconnect_mode_ssot(
     assert stream.session_generation == 4
     e4 = stream.handle_raw_frame(valid_frame_a)
     assert e4[0].session_generation == 4
+
+
+# ── BHS-06: Lazy AsyncHttpEngine, Context Managers, Timeout/Retry & Gzip CSV DoS Cap ──
+def test_bhs06_lazy_async_engine_context_managers_timeout_retry_and_gzip_csv_cap() -> None:
+    import gzip
+
+    import httpx
+    from bt_api_base.exceptions import RequestFailedError
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.instrument_rules import parse_kite_instruments_csv
+
+    key_id, sec_id, acc_id = _ephemeral_creds()
+
+    # 1. Invalid timeout_sec / max_read_retries rejected
+    for bad_timeout in (0, -1.5, True, float("nan"), float("inf")):
+        with pytest.raises(ContractError, match="timeout_sec"):
+            ZerodhaRequestDataStock(
+                environment="paper",
+                api_key=key_id,
+                api_secret=sec_id,
+                access_token=acc_id,
+                timeout_sec=bad_timeout,
+            )
+
+    for bad_retries in (-1, 11, True, 1.5):
+        with pytest.raises(ContractError, match="max_read_retries"):
+            ZerodhaRequestDataStock(
+                environment="paper",
+                api_key=key_id,
+                api_secret=sec_id,
+                access_token=acc_id,
+                max_read_retries=bad_retries,
+            )
+
+    # 2. Sync context manager + lazy AsyncHttpEngine (zero unawaited async pool on sync-only feed)
+    def _csv_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/instruments/ERR":
+            return httpx.Response(
+                200,
+                json={"status": "error", "error_type": "TokenException", "message": "Expired"},
+            )
+        csv_body = (
+            "instrument_token,tradingsymbol,tick_size,lot_size,exchange\n408065,INFY,0.05,1,NSE\n"
+        )
+        return httpx.Response(200, content=gzip.compress(csv_body.encode("utf-8")))
+
+    with ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=key_id,
+        api_secret=sec_id,
+        access_token=acc_id,
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_csv_handler),
+    ) as feed:
+        assert feed.has_async_http_engine is False
+        rows = feed.fetch_csv_endpoint("/instruments/NSE")
+        assert len(rows) == 1
+        assert rows[0]["tradingsymbol"] == "INFY"
+        assert feed.token_registry.get_token("NSE:INFY") == 408065
+
+        with pytest.raises(RequestFailedError):
+            feed.fetch_csv_endpoint("/instruments/ERR")
+        assert feed.has_async_http_engine is False
+
+    assert feed.is_closed is True
+
+    # 3. Streaming gzip decompression cap prevents zip-bomb OOM
+    bomb_payload = gzip.compress(("A" * 2048).encode("utf-8"))
+    with pytest.raises(ContractError, match="max_decompressed_bytes"):
+        parse_kite_instruments_csv(bomb_payload, max_decompressed_bytes=512)

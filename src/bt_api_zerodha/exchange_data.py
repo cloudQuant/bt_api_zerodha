@@ -140,6 +140,7 @@ class ZerodhaExchangeData(ExchangeData):
         custom_rest_url: str | None = None,
         custom_login_url: str | None = None,
         custom_ws_url: str | None = None,
+        allow_custom_host: bool = False,
     ) -> None:
         super().__init__()
         self.exchange_name = "ZERODHA"
@@ -154,6 +155,7 @@ class ZerodhaExchangeData(ExchangeData):
             custom_rest_url=custom_rest_url,
             custom_login_url=custom_login_url,
             custom_ws_url=custom_ws_url,
+            allow_custom_host=allow_custom_host,
         )
         self.rest_url = self.profile.rest_base_url
         self.login_url = self.profile.login_url
@@ -247,6 +249,7 @@ class ZerodhaExchangeDataStock(ZerodhaExchangeData):
         custom_rest_url: str | None = None,
         custom_login_url: str | None = None,
         custom_ws_url: str | None = None,
+        allow_custom_host: bool = False,
     ) -> None:
         super().__init__(
             asset_type="STK",
@@ -255,4 +258,5 @@ class ZerodhaExchangeDataStock(ZerodhaExchangeData):
             custom_rest_url=custom_rest_url,
             custom_login_url=custom_login_url,
             custom_ws_url=custom_ws_url,
+            allow_custom_host=allow_custom_host,
         )

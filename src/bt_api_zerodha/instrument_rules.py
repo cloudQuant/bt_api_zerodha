@@ -27,24 +27,87 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any, Literal
 
+from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
 from bt_api_zerodha.normalization import to_decimal
 from bt_api_zerodha.symbol_codec import VALID_ZERODHA_EXCHANGES, normalize_zerodha_exchange
 
+DEFAULT_MAX_INSTRUMENTS_CSV_BYTES = 64 * 1024 * 1024  # 64 MiB decompressed cap
+_GZIP_READ_CHUNK_BYTES = 65_536
+
 __all__ = [
+    "DEFAULT_MAX_INSTRUMENTS_CSV_BYTES",
     "parse_kite_instruments_csv",
     "project_zerodha_instrument_rules",
 ]
 
 
-def parse_kite_instruments_csv(raw_csv: str | bytes) -> list[dict[str, str]]:
-    """Decode plain or gzipped Kite `/instruments` CSV bytes/text into row dicts."""
+def _decompress_gzip_bounded(raw_gz: bytes, *, max_decompressed_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_gz)) as gz_file:
+            while True:
+                chunk = gz_file.read(_GZIP_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_decompressed_bytes:
+                    raise ContractError(
+                        f"[ZERODHA] Decompressed /instruments CSV exceeds "
+                        f"max_decompressed_bytes ({max_decompressed_bytes}B)"
+                    )
+                chunks.append(chunk)
+    except ContractError:
+        raise
+    except Exception as exc:
+        raise ContractError(f"[ZERODHA] Malformed gzipped /instruments CSV payload: {exc}") from exc
+    return b"".join(chunks)
+
+
+def parse_kite_instruments_csv(
+    raw_csv: str | bytes,
+    *,
+    max_decompressed_bytes: int = DEFAULT_MAX_INSTRUMENTS_CSV_BYTES,
+) -> list[dict[str, str]]:
+    """Decode plain or gzipped Kite `/instruments` CSV bytes/text into row dicts with DoS cap."""
+    if (
+        isinstance(max_decompressed_bytes, bool)
+        or not isinstance(max_decompressed_bytes, int)
+        or max_decompressed_bytes <= 0
+    ):
+        raise ContractError(
+            f"[ZERODHA] max_decompressed_bytes must be > 0, got {max_decompressed_bytes!r}"
+        )
+
     if isinstance(raw_csv, bytes):
-        data_bytes = gzip.decompress(raw_csv) if raw_csv[:2] == b"\x1f\x8b" else raw_csv
-        text = data_bytes.decode("utf-8")
+        if raw_csv[:2] == b"\x1f\x8b":
+            data_bytes = _decompress_gzip_bounded(
+                raw_csv, max_decompressed_bytes=max_decompressed_bytes
+            )
+        else:
+            if len(raw_csv) > max_decompressed_bytes:
+                raise ContractError(
+                    f"[ZERODHA] /instruments CSV size {len(raw_csv)}B exceeds "
+                    f"max_decompressed_bytes ({max_decompressed_bytes}B)"
+                )
+            data_bytes = raw_csv
+        try:
+            text = data_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ContractError(f"[ZERODHA] /instruments CSV is not valid UTF-8: {exc}") from exc
     else:
+        if (
+            len(raw_csv) > max_decompressed_bytes
+            or len(raw_csv.encode("utf-8")) > max_decompressed_bytes
+        ):
+            raise ContractError(
+                f"[ZERODHA] /instruments CSV text exceeds "
+                f"max_decompressed_bytes ({max_decompressed_bytes}B)"
+            )
         text = raw_csv
+
     stripped = text.lstrip()
     if not stripped:
         return []
@@ -65,7 +128,10 @@ def _extract_instrument_rows(payload: Any) -> Sequence[Mapping[str, Any]]:
     if isinstance(payload, bytes):
         if payload[:2] == b"\x1f\x8b":
             return parse_kite_instruments_csv(payload)
-        text = payload.decode("utf-8")
+        data_bytes = payload
+        if len(data_bytes) > DEFAULT_MAX_INSTRUMENTS_CSV_BYTES:
+            raise ContractError("[ZERODHA] /instruments payload exceeds max_decompressed_bytes")
+        text = data_bytes.decode("utf-8")
         return _extract_instrument_rows(text)
     if isinstance(payload, str):
         s = payload.strip()
