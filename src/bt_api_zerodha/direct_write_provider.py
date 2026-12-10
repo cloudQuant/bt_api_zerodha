@@ -67,7 +67,12 @@ from bt_api_zerodha.errors import (
     is_zerodha_payload_success,
     redact_zerodha_sensitive_data,
 )
-from bt_api_zerodha.feeds.stock import VALID_KITE_ORDER_VARIETIES, ZerodhaRequestDataStock
+from bt_api_zerodha.feeds.stock import (
+    VALID_KITE_ORDER_TYPES,
+    VALID_KITE_ORDER_VARIETIES,
+    VALID_KITE_VALIDITIES,
+    ZerodhaRequestDataStock,
+)
 from bt_api_zerodha.normalization import (
     derive_zerodha_order_tag,
     parse_strict_bool,
@@ -118,6 +123,13 @@ def _clean_id(raw: object) -> str | None:
         return None
     text = str(raw).strip()
     return text if text and text.lower() != "null" else None
+
+
+def _parse_positive_decimal_field(raw: Any, *, field_name: str) -> Decimal:
+    dec = to_decimal(raw, default=None)
+    if dec <= Decimal("0"):
+        raise ContractError(f"[ZERODHA] {field_name} must be > 0, got {raw!r}")
+    return dec
 
 
 def map_zerodha_lifecycle_status(
@@ -803,11 +815,22 @@ class ZerodhaDirectWriteProvider:
                 f"(already tracked as order_id={existing_oid!r})",
             )
 
-        px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
+        try:
+            if request.stop_price is not None and request.stop_price <= Decimal("0"):
+                raise ContractError(f"[ZERODHA] stop_price must be > 0, got {request.stop_price!r}")
+            ext_trig_px = (
+                _parse_positive_decimal_field(ext["trigger_price"], field_name="trigger_price")
+                if ext.get("trigger_price") is not None
+                else None
+            )
+        except ContractError as exc:
+            return self._reject(grant, native_id, "InputException", exc)
+
+        trig_px = request.stop_price if request.stop_price is not None else ext_trig_px
+        px_err = self._validate_price_against_spec(request.price, trig_px, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
 
-        trig_px: Decimal | None = None
         if request.order_type == OrderType.STOP_LIMIT:
             kite_otype = "SL"
             if request.price is None or request.price <= Decimal("0"):
@@ -817,33 +840,24 @@ class ZerodhaDirectWriteProvider:
                     "InputException",
                     "Kite SL (Stoploss-Limit) order requires price > 0",
                 )
-            trig_val = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
-            if trig_val <= Decimal("0"):
+            if trig_px is None or trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
                     native_id,
                     "InputException",
                     "Kite SL (Stoploss-Limit) order requires stop_price / trigger_price > 0",
                 )
-            trig_px = trig_val
         elif request.order_type == OrderType.STOP_MARKET:
             kite_otype = "SL-M"
-            trig_val = request.stop_price or to_decimal(ext.get("trigger_price"), "0")
-            if trig_val <= Decimal("0"):
+            if trig_px is None or trig_px <= Decimal("0"):
                 return self._reject(
                     grant,
                     native_id,
                     "InputException",
                     "Kite SL-M (Stoploss-Market) order requires stop_price / trigger_price > 0",
                 )
-            trig_px = trig_val
         elif request.order_type == OrderType.MARKET:
             kite_otype = "MARKET"
-            trig_px = (
-                to_decimal(ext["trigger_price"], "0")
-                if ext.get("trigger_price") is not None
-                else None
-            )
         else:
             kite_otype = "LIMIT"
             if request.price is None or request.price <= Decimal("0"):
@@ -853,18 +867,15 @@ class ZerodhaDirectWriteProvider:
                     "InputException",
                     "Kite LIMIT order requires price > 0",
                 )
-            trig_px = (
-                to_decimal(ext["trigger_price"], "0")
-                if ext.get("trigger_price") is not None
-                else None
-            )
 
         validity = (
             str(ext.get("validity")).strip().upper()
-            if ext.get("validity")
+            if ext.get("validity") is not None and str(ext.get("validity")).strip()
             else ("IOC" if request.time_in_force == TimeInForce.IOC else "DAY")
         )
         try:
+            if validity not in VALID_KITE_VALIDITIES:
+                raise ContractError(f"[ZERODHA] Invalid Kite validity {validity!r}")
             val_ttl = (
                 parse_strict_int(ext["validity_ttl"], field_name="validity_ttl", min_value=1)
                 if ext.get("validity_ttl") is not None
@@ -936,9 +947,7 @@ class ZerodhaDirectWriteProvider:
                     product=product,
                     variety=variety,
                     price=request.price,
-                    trigger_price=trig_px
-                    if (trig_px is not None and trig_px > Decimal("0"))
-                    else None,
+                    trigger_price=trig_px,
                     validity=validity,
                     validity_ttl=val_ttl,
                     disclosed_quantity=disc_qty,
@@ -1007,7 +1016,12 @@ class ZerodhaDirectWriteProvider:
         )
 
         # Optional idempotent order-history read confirmation (never re-sends POST /orders/*)
-        if bool(ext.get("confirm_order_history")):
+        confirm_hist = (
+            parse_strict_bool(ext["confirm_order_history"], field_name="confirm_order_history")
+            if ext.get("confirm_order_history") is not None
+            else False
+        )
+        if confirm_hist:
             with contextlib.suppress(Exception):
                 hist_raw = self._feed.get_order_history(oid).get_input_data()
                 if isinstance(hist_raw, Mapping) and is_zerodha_payload_success(hist_raw):
@@ -1108,6 +1122,14 @@ class ZerodhaDirectWriteProvider:
             else (prior.quantity_unit if prior is not None else "shares")
         )
 
+        if request.new_price is not None and request.new_price <= Decimal("0"):
+            return self._reject(
+                grant,
+                native_id,
+                "InputException",
+                f"Amended price must be > 0, got {request.new_price}",
+            )
+
         shares_int: int | None = None
         if request.new_quantity is not None:
             if request.new_quantity <= Decimal("0") or (
@@ -1130,10 +1152,27 @@ class ZerodhaDirectWriteProvider:
                         f"Amended quantity {request.new_quantity} is not a multiple of {lot_size}",
                     )
                 shares_int = int(request.new_quantity)
-
-        px_err = self._validate_price_against_spec(request.new_price, None, spec)
-        if px_err is not None:
-            return self._reject(grant, native_id, px_err[0], px_err[1])
+            if spec is not None and spec.max_qty is not None and Decimal(shares_int) > spec.max_qty:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "InputException",
+                    f"Amended quantity {shares_int} exceeds max_qty {spec.max_qty}",
+                )
+            if prior is not None and prior.filled_quantity > Decimal("0"):
+                prior_filled_shares = (
+                    int(prior.filled_quantity * lot_size)
+                    if prior.quantity_unit == "lots"
+                    else int(prior.filled_quantity)
+                )
+                if shares_int <= prior_filled_shares:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "InputException",
+                        f"Amended quantity ({shares_int}) must exceed already filled quantity "
+                        f"({prior_filled_shares})",
+                    )
 
         variety = (
             str(
@@ -1144,25 +1183,68 @@ class ZerodhaDirectWriteProvider:
             .strip()
             .lower()
         )
+        if variety not in VALID_KITE_ORDER_VARIETIES:
+            return self._reject(
+                grant,
+                native_id,
+                "InputException",
+                f"Unsupported Kite order variety {variety!r}",
+            )
 
         try:
+            new_trig_px = (
+                _parse_positive_decimal_field(
+                    ext["new_trigger_price"], field_name="new_trigger_price"
+                )
+                if ext.get("new_trigger_price") is not None
+                else None
+            )
+            new_ot = (
+                str(ext["new_order_type"]).strip().upper()
+                if ext.get("new_order_type") is not None and str(ext["new_order_type"]).strip()
+                else None
+            )
+            if new_ot is not None and new_ot not in VALID_KITE_ORDER_TYPES:
+                raise ContractError(f"[ZERODHA] Invalid Kite order_type {new_ot!r}")
+            amend_val = (
+                str(ext["validity"]).strip().upper()
+                if ext.get("validity") is not None and str(ext["validity"]).strip()
+                else None
+            )
+            if amend_val is not None and amend_val not in VALID_KITE_VALIDITIES:
+                raise ContractError(f"[ZERODHA] Invalid Kite validity {amend_val!r}")
             val_ttl_amend = (
                 parse_strict_int(ext["validity_ttl"], field_name="validity_ttl", min_value=1)
                 if ext.get("validity_ttl") is not None
                 else None
             )
+            if amend_val == "TTL" and val_ttl_amend is None:
+                raise ContractError(
+                    "[ZERODHA] validity='TTL' requires positive integer validity_ttl"
+                )
+            eff_max_disc_shares: int | None = shares_int
+            if eff_max_disc_shares is None and prior is not None and prior.quantity > Decimal("0"):
+                eff_max_disc_shares = (
+                    int(prior.quantity * lot_size)
+                    if prior.quantity_unit == "lots"
+                    else int(prior.quantity)
+                )
             disc_amend = (
                 parse_strict_int(
                     ext["new_disclosed_quantity"],
                     field_name="new_disclosed_quantity",
                     min_value=0,
-                    max_value=shares_int,
+                    max_value=eff_max_disc_shares,
                 )
                 if ext.get("new_disclosed_quantity") is not None
                 else None
             )
         except ContractError as exc:
             return self._reject(grant, native_id, "InputException", exc)
+
+        px_err = self._validate_price_against_spec(request.new_price, new_trig_px, spec)
+        if px_err is not None:
+            return self._reject(grant, native_id, px_err[0], px_err[1])
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1171,19 +1253,9 @@ class ZerodhaDirectWriteProvider:
                     variety=variety,
                     quantity=shares_int,
                     price=request.new_price,
-                    order_type=(
-                        str(ext["new_order_type"]).strip().upper()
-                        if ext.get("new_order_type")
-                        else None
-                    ),
-                    trigger_price=(
-                        to_decimal(ext["new_trigger_price"], "0")
-                        if ext.get("new_trigger_price") is not None
-                        else None
-                    ),
-                    validity=(
-                        str(ext["validity"]).strip().upper() if ext.get("validity") else None
-                    ),
+                    order_type=new_ot,
+                    trigger_price=new_trig_px,
+                    validity=amend_val,
                     validity_ttl=val_ttl_amend,
                     disclosed_quantity=disc_amend,
                     parent_order_id=(

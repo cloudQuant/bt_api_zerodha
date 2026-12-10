@@ -877,6 +877,8 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
                 field_name="validity_ttl",
                 min_value=1,
             )
+        if form_body.get("validity") == "TTL" and "validity_ttl" not in form_body:
+            raise ContractError("[ZERODHA] validity='TTL' requires positive integer validity_ttl")
         if disclosed_quantity is not None:
             max_disc = form_body.get("quantity")
             form_body["disclosed_quantity"] = parse_strict_int(
