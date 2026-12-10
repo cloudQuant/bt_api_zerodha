@@ -251,6 +251,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
+        self._paper_short_collateral: dict[tuple[str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
@@ -440,6 +441,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
             self._cache_put_locked(self._tickers, canon, normalized)
             if self._active_backend == "local_paper":
                 matched = self._match_resting_paper_orders_locked(canon, normalized)
+                self._revalue_paper_positions_locked(canon, normalized)
         self._emit_event(strategy_scope=None, payload=normalized, allow_coalesce=True)
         for scope, ev in matched:
             self._emit_event(strategy_scope=scope, payload=ev, allow_coalesce=False)
@@ -813,6 +815,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
             bal = self._ensure_paper_account_locked(account_id)
             free = bal["free"]
             locked = bal["locked"]
+            total_unrl, long_mkt_val = self._paper_portfolio_valuation_locked(account_id)
         return (
             BalanceSnapshot(
                 route=self.descriptor.route_key,
@@ -827,6 +830,8 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                     "environment": "paper",
                     "execution_backend": "local_paper",
                     "simulated": True,
+                    "unrealized_pnl": str(total_unrl),
+                    "long_market_value": str(long_mkt_val),
                 },
             ),
         )
@@ -836,7 +841,20 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
         balances = self.fetch_balances(account_id)
         inr = balances[0]
         unrl = to_decimal(inr.venue_extensions.get("unrealized_pnl"), "0")
-        equity = inr.total + unrl
+        if self._active_backend == "local_paper":
+            with self._lock:
+                short_unrl = sum(
+                    (
+                        (pos.unrealized_pnl or Decimal("0"))
+                        for (acct, _sym), pos in self._paper_positions.items()
+                        if acct == account_id and pos.position_side == "SHORT"
+                    ),
+                    Decimal("0"),
+                )
+            long_mkt_val = to_decimal(inr.venue_extensions.get("long_market_value"), "0")
+            equity = inr.total + long_mkt_val + short_unrl
+        else:
+            equity = inr.total + unrl
         ext: dict[str, Any] = {
             "exchange": "ZERODHA",
             "environment": self._environment,

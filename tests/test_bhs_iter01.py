@@ -722,3 +722,195 @@ def test_bhs06_lazy_async_engine_context_managers_timeout_retry_and_gzip_csv_cap
     bomb_payload = gzip.compress(("A" * 2048).encode("utf-8"))
     with pytest.raises(ContractError, match="max_decompressed_bytes"):
         parse_kite_instruments_csv(bomb_payload, max_decompressed_bytes=512)
+
+
+# ── BHS-07: Local Paper Failed-Amend Lock Preservation, SELL/MARKET Guards & Live MTM ──
+def test_bhs07_paper_failed_amend_preserves_lock_sell_market_checks_and_mtm_pnl() -> None:
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        TickerSnapshot,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_zerodha.live_route_driver import ZerodhaLiveRouteDriver
+    from bt_api_zerodha.manifest import build_manifest
+
+    @dataclass
+    class _Cfg:
+        account_id: str = "AB1234"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(default_factory=lambda: {"initial_equity_inr": "20000"})
+
+    manifest = build_manifest()
+    desc = manifest.routes["ZERODHA___STK"]
+
+    def _grant(
+        drv: ZerodhaLiveRouteDriver, idx: int, coid: str | None = None
+    ) -> WriteAdmissionGrant:
+        nid = drv.reserve_native_identity(account_id="AB1234", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=f"bhs07-{idx}",
+            route="ZERODHA___STK",
+            session_generation=drv.current_session_generation(),
+            native_identity=nid,
+        )
+
+    with ZerodhaLiveRouteDriver(manifest=manifest, descriptor=desc, route_config=_Cfg()) as drv:
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="ZERODHA___STK",
+                symbol="NSE:INFY",
+                last_price=Decimal("1500.00"),
+                bid_price=Decimal("1499.95"),
+                ask_price=Decimal("1500.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+
+        # 1. Place resting BUY LIMIT 10 @ 1400 -> locks 14,000, free = 6,000
+        p1 = drv.send_single_write(
+            _grant(drv, 1, "P7-001"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1400.00"),
+                client_order_id="P7-001",
+            ),
+        )
+        assert p1.status == WriteStatus.SENT
+        assert drv.fetch_balances("AB1234")[0].locked == Decimal("14000.00")
+        assert drv.fetch_balances("AB1234")[0].available == Decimal("6000.00")
+
+        # 2. Duplicate client_order_id rejected
+        p_dup = drv.send_single_write(
+            _grant(drv, 2, "P7-001"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1"),
+                quantity_unit="shares",
+                price=Decimal("1400.00"),
+                client_order_id="P7-001",
+            ),
+        )
+        assert p_dup.status == WriteStatus.DEFINITE_REJECT
+        assert p_dup.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+
+        # 3. Failed amend (qty=20 @ 1400 requires 28,000 > 20,000) MUST preserve 14,000 lock!
+        am_fail = drv.send_single_write(
+            _grant(drv, 3),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:INFY",
+                client_order_id="P7-001",
+                new_quantity=Decimal("20"),
+                quantity_unit="shares",
+            ),
+        )
+        assert am_fail.status == WriteStatus.DEFINITE_REJECT
+        assert am_fail.error_code == "MarginException"
+        assert drv.fetch_balances("AB1234")[0].locked == Decimal("14000.00")
+        assert drv.fetch_balances("AB1234")[0].available == Decimal("6000.00")
+
+        # 4. Symbol mismatch on amend/cancel rejected
+        am_sym = drv.send_single_write(
+            _grant(drv, 4),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:TCS",
+                client_order_id="P7-001",
+                new_price=Decimal("1405.00"),
+            ),
+        )
+        assert am_sym.status == WriteStatus.DEFINITE_REJECT
+        assert am_sym.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        can_sym = drv.send_single_write(
+            _grant(drv, 5),
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:TCS", client_order_id="P7-001"),
+        )
+        assert can_sym.status == WriteStatus.DEFINITE_REJECT
+        assert can_sym.error_code == "ORDER_SYMBOL_MISMATCH"
+
+        # 5. Unbacked CNC SELL rejected with HoldingException; oversized MARKET BUY rejected
+        cnc_sell = drv.send_single_write(
+            _grant(drv, 6, "P7-CNC"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1550.00"),
+                client_order_id="P7-CNC",
+                venue_extensions={"product": "CNC"},
+            ),
+        )
+        assert cnc_sell.status == WriteStatus.DEFINITE_REJECT
+        assert cnc_sell.error_code == "HoldingException"
+
+        mkt_buy_big = drv.send_single_write(
+            _grant(drv, 7, "P7-MKT"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                client_order_id="P7-MKT",
+            ),
+        )
+        assert mkt_buy_big.status == WriteStatus.DEFINITE_REJECT
+        assert mkt_buy_big.error_code == "MarginException"
+
+        # 6. Crossing amend_order (>= ask 1500.00) immediately fills at 1500.00!
+        am_cross = drv.send_single_write(
+            _grant(drv, 8),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:INFY",
+                client_order_id="P7-001",
+                new_price=Decimal("1505.00"),
+            ),
+        )
+        assert am_cross.status == WriteStatus.SENT
+        assert am_cross.order is not None
+        assert am_cross.order.status == OrderLifecycleStatus.FILLED
+        assert am_cross.order.avg_fill_price == Decimal("1500.00")
+
+        # 7. Seed ticker move to 1525.00 -> MTM unrealized_pnl == +250.00, equity == 20250.00!
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="ZERODHA___STK",
+                symbol="NSE:INFY",
+                last_price=Decimal("1525.00"),
+                bid_price=Decimal("1524.95"),
+                ask_price=Decimal("1525.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        pos = drv.fetch_positions("AB1234")
+        assert len(pos) == 1
+        assert pos[0].mark_price == Decimal("1525.00")
+        assert pos[0].unrealized_pnl == Decimal("250.00")
+        summary = drv.get_account_summary("AB1234")
+        assert summary.equity == Decimal("20250.00")
