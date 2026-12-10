@@ -537,3 +537,116 @@ def test_bhs04_cross_symbol_isolation_cancel_modify_ack_and_frozen_containers() 
     frozen_tk = containers[7]
     assert isinstance(frozen_tk, ZerodhaTickerData)
     assert frozen_tk.extract_decimals_inr()["last_price"] == Decimal("3890.25")
+
+
+# ── BHS-05: WebSocket Frame Size Cap, A->B->A Dedup Preservation & Reconnect Mode SSoT ──
+def test_bhs05_ws_frame_size_cap_aba_dedup_preservation_and_reconnect_mode_ssot() -> None:
+    import json
+
+    from bt_api_zerodha.symbol_codec import InstrumentTokenRegistry
+    from bt_api_zerodha.websocket import (
+        build_kite_ws_binary_frame,
+        build_kite_ws_single_packet,
+        decode_kite_ws_binary_frame,
+    )
+
+    reg = InstrumentTokenRegistry()
+    reg.register("NSE:INFY", 408065)
+
+    stream = ZerodhaMarketStream(
+        token_registry=reg,
+        max_frame_bytes=512,
+        session_generation=1,
+    )
+    stream.start()
+
+    # 1. Pre-decode oversized binary & text frame rejection + trailing-byte rejection
+    with pytest.raises(ContractError, match="max_frame_bytes"):
+        stream.handle_raw_frame("x" * 600)
+
+    with pytest.raises(ContractError, match="max_frame_bytes"):
+        stream.handle_raw_frame(b"\x00" * 600)
+
+    pkt_a = build_kite_ws_single_packet(
+        mode="ltp",
+        instrument_token=408065,
+        ltp_scaled=154850,
+    )
+    valid_frame_a = build_kite_ws_binary_frame([pkt_a])
+    with pytest.raises(ContractError, match="trailing"):
+        decode_kite_ws_binary_frame(valid_frame_a + b"\x99\x99")
+
+    # 2. A -> B -> A oscillation MUST emit 3 distinct dedup_keys (never collapse second A!)
+    pkt_b = build_kite_ws_single_packet(
+        mode="ltp",
+        instrument_token=408065,
+        ltp_scaled=154900,
+    )
+    e1 = stream.handle_raw_frame(valid_frame_a)
+    e2 = stream.handle_raw_frame(build_kite_ws_binary_frame([pkt_b]))
+    e3 = stream.handle_raw_frame(valid_frame_a)
+    assert len(e1) == 1 and len(e2) == 1 and len(e3) == 1
+    assert len({e1[0].dedup_key, e2[0].dedup_key, e3[0].dedup_key}) == 3
+
+    # Order postback: exact duplicate retransmit suppressed, A -> B -> A price amend preserved!
+    ord_a = json.dumps(
+        {
+            "type": "order",
+            "data": {
+                "order_id": "220303000308932",
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "order_type": "LIMIT",
+                "status": "OPEN",
+                "quantity": 10,
+                "filled_quantity": 0,
+                "price": 1540.0,
+            },
+        }
+    )
+    ord_b = json.dumps(
+        {
+            "type": "order",
+            "data": {
+                "order_id": "220303000308932",
+                "exchange": "NSE",
+                "tradingsymbol": "INFY",
+                "transaction_type": "BUY",
+                "order_type": "LIMIT",
+                "status": "OPEN",
+                "quantity": 10,
+                "filled_quantity": 0,
+                "price": 1541.0,
+            },
+        }
+    )
+    oe1 = stream.handle_raw_frame(ord_a)
+    oe_dup = stream.handle_raw_frame(ord_a)
+    oe2 = stream.handle_raw_frame(ord_b)
+    oe3 = stream.handle_raw_frame(ord_a)
+    assert len(oe1) == 1
+    assert oe_dup == ()
+    assert len(oe2) == 1
+    assert len(oe3) == 1
+    assert len({oe1[0].dedup_key, oe2[0].dedup_key, oe3[0].dedup_key}) == 3
+
+    # 3. Upgrading mode ltp -> full updates reconnect SSoT without stale ltp downgrade
+    stream.subscribe(["ltp:NSE:INFY"])
+    stream.subscribe(["full:NSE:INFY"])
+    recon_frames = [json.loads(f) for f in stream.reconnect_subscription_frames()]
+    assert recon_frames == [
+        {"a": "subscribe", "v": [408065]},
+        {"a": "mode", "v": ["full", [408065]]},
+    ]
+
+    # Unsubscribing with different mode alias removes token completely
+    stream.unsubscribe(["NSE:INFY"])
+    assert stream.subscription_count == 0
+    assert stream.reconnect_subscription_frames() == ()
+
+    # 4. Session generation synchronization
+    stream.set_session_generation(4)
+    assert stream.session_generation == 4
+    e4 = stream.handle_raw_frame(valid_frame_a)
+    assert e4[0].session_generation == 4

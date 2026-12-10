@@ -75,6 +75,7 @@ KITE_MODE_LTP = "ltp"
 KITE_MODE_QUOTE = "quote"
 KITE_MODE_FULL = "full"
 MAX_KITE_WS_INSTRUMENTS = 3000
+DEFAULT_MAX_WS_FRAME_BYTES = 1_048_576  # 1 MiB pre-decode DoS cap
 
 _CHANNEL_TO_KITE_MODE: dict[str, str] = {
     "ltp": KITE_MODE_LTP,
@@ -87,12 +88,14 @@ _CHANNEL_TO_KITE_MODE: dict[str, str] = {
 }
 
 __all__ = [
+    "DEFAULT_MAX_WS_FRAME_BYTES",
     "KITE_MODE_FULL",
     "KITE_MODE_LTP",
     "KITE_MODE_QUOTE",
     "MAX_KITE_WS_INSTRUMENTS",
     "ZerodhaMarketStream",
     "build_kite_ws_binary_frame",
+    "build_kite_ws_frames_from_token_modes",
     "build_kite_ws_single_packet",
     "build_kite_ws_subscription_frames",
     "decode_kite_ws_binary_frame",
@@ -152,6 +155,16 @@ def _build_tls_ssl_options() -> dict[str, Any]:
         "cert_reqs": ssl.CERT_REQUIRED,
         "check_hostname": True,
     }
+
+
+def _validate_max_frame_bytes(max_frame_bytes: int) -> int:
+    if isinstance(max_frame_bytes, bool) or not isinstance(max_frame_bytes, int):
+        raise ContractError(
+            f"[ZERODHA] max_frame_bytes must be a positive integer, got {max_frame_bytes!r}"
+        )
+    if max_frame_bytes <= 0:
+        raise ContractError(f"[ZERODHA] max_frame_bytes must be > 0, got {max_frame_bytes}")
+    return max_frame_bytes
 
 
 def parse_kite_ws_topic(
@@ -223,31 +236,23 @@ def parse_kite_ws_topic(
     return mode, tok, canon
 
 
-def build_kite_ws_subscription_frames(
-    topics: Sequence[str],
-    *,
-    subscribe: bool = True,
-    token_registry: InstrumentTokenRegistry | None = None,
+def build_kite_ws_frames_from_token_modes(
+    token_modes: Mapping[int, str],
 ) -> list[str]:
-    """Build official Kite Connect v3 WS JSON action frames (`subscribe`/`mode`/`unsubscribe`)."""
-    reg = token_registry if token_registry is not None else InstrumentTokenRegistry()
+    """Build deterministic Kite WS `subscribe` + `mode` frames from `{token: active_mode}` SSoT."""
+    if not token_modes:
+        return []
     all_tokens: list[int] = []
     by_mode: dict[str, list[int]] = {}
-    for raw in topics:
-        mode, tok, _canon = parse_kite_ws_topic(raw, token_registry=reg)
-        if mode == "orders" or tok == 0:
-            # Order postbacks stream automatically over Kite WebSocket once authenticated
-            continue
-        if tok not in all_tokens:
-            all_tokens.append(tok)
-        bucket = by_mode.setdefault(mode, [])
-        if tok not in bucket:
-            bucket.append(tok)
-
-    if not all_tokens:
-        return []
-    if not subscribe:
-        return [json.dumps({"a": "unsubscribe", "v": all_tokens}, separators=(",", ":"))]
+    for raw_tok, raw_mode in token_modes.items():
+        if isinstance(raw_tok, bool) or int(raw_tok) <= 0:
+            raise ContractError(f"[ZERODHA] Invalid instrument_token {raw_tok!r}")
+        tok = int(raw_tok)
+        mode = str(raw_mode or "").strip().lower()
+        if mode not in {KITE_MODE_LTP, KITE_MODE_QUOTE, KITE_MODE_FULL}:
+            raise ContractError(f"[ZERODHA] Invalid Kite WS mode {raw_mode!r} for token {tok}")
+        all_tokens.append(tok)
+        by_mode.setdefault(mode, []).append(tok)
 
     frames: list[str] = [json.dumps({"a": "subscribe", "v": all_tokens}, separators=(",", ":"))]
     for mode in (KITE_MODE_LTP, KITE_MODE_QUOTE, KITE_MODE_FULL):
@@ -257,14 +262,47 @@ def build_kite_ws_subscription_frames(
     return frames
 
 
+def build_kite_ws_subscription_frames(
+    topics: Sequence[str],
+    *,
+    subscribe: bool = True,
+    token_registry: InstrumentTokenRegistry | None = None,
+) -> list[str]:
+    """Build official Kite Connect v3 WS JSON action frames (`subscribe`/`mode`/`unsubscribe`)."""
+    reg = token_registry if token_registry is not None else InstrumentTokenRegistry()
+    token_modes: dict[int, str] = {}
+    for raw in topics:
+        mode, tok, _canon = parse_kite_ws_topic(raw, token_registry=reg)
+        if mode == "orders" or tok == 0:
+            # Order postbacks stream automatically over Kite WebSocket once authenticated
+            continue
+        token_modes[tok] = mode
+
+    if not token_modes:
+        return []
+    if not subscribe:
+        return [
+            json.dumps({"a": "unsubscribe", "v": list(token_modes.keys())}, separators=(",", ":"))
+        ]
+    return build_kite_ws_frames_from_token_modes(token_modes)
+
+
 def decode_kite_ws_binary_frame(
     binary_data: bytes | bytearray | memoryview,
+    *,
+    max_frame_bytes: int = DEFAULT_MAX_WS_FRAME_BYTES,
 ) -> list[dict[str, Any]]:
     """Decode an official Big-Endian (`>`) Kite Connect v3 multi-packet binary WebSocket frame.
 
     Returns `[]` for 0–1 byte server heartbeat frames.
-    Raises `ContractError` on truncated or malformed packet framing.
+    Raises `ContractError` on oversized, truncated, or malformed packet framing.
     """
+    cap = _validate_max_frame_bytes(max_frame_bytes)
+    raw_len = len(binary_data)
+    if raw_len > cap:
+        raise ContractError(
+            f"[ZERODHA] Kite WS binary frame size {raw_len}B exceeds max_frame_bytes {cap}B"
+        )
     buf = bytes(binary_data)
     n = len(buf)
     if n <= 1:
@@ -290,6 +328,11 @@ def decode_kite_ws_binary_frame(
         if pkt_len == 0:
             continue
         decoded_packets.append(_decode_single_kite_packet(pkt))
+
+    if offset != n:
+        raise ContractError(
+            f"[ZERODHA] Malformed Kite WS binary frame: {n - offset} trailing unparsed bytes"
+        )
 
     return decoded_packets
 
@@ -516,10 +559,19 @@ class ZerodhaMarketStream(MarketStreamPort):
         token_registry: InstrumentTokenRegistry | None = None,
         session_generation: int = 1,
         max_buffer_size: int = 4096,
+        max_frame_bytes: int = DEFAULT_MAX_WS_FRAME_BYTES,
         connect_network: bool = False,
         allow_custom_wss_host: bool = False,
         on_send: Callable[[str], None] | None = None,
     ) -> None:
+        if (
+            isinstance(session_generation, bool)
+            or not isinstance(session_generation, int)
+            or session_generation < 1
+        ):
+            raise ContractError(
+                f"[ZERODHA] session_generation must be >= 1, got {session_generation!r}"
+            )
         self.route = str(route or "ZERODHA___STK").strip().upper()
         self.account_id = account_id
         self.wss_url = _validate_wss_url(
@@ -532,6 +584,7 @@ class ZerodhaMarketStream(MarketStreamPort):
         self._codec = ZerodhaSymbolCodec("STK", token_registry=self._token_registry)
         self._session_generation = session_generation
         self._max_buffer_size = max(16, int(max_buffer_size))
+        self._max_frame_bytes = _validate_max_frame_bytes(max_frame_bytes)
         self._connect_network = connect_network
         self._on_send = on_send
         self._lock = threading.RLock()
@@ -544,6 +597,7 @@ class ZerodhaMarketStream(MarketStreamPort):
         self._last_error: str | None = None
         self._subscribed_tokens: dict[int, str] = {}
         self._topics: set[str] = set()
+        self._last_order_wire_sig: dict[str, tuple[Any, ...]] = {}
         self._events: deque[StreamEventEnvelope] = deque(maxlen=self._max_buffer_size)
         self._sent_messages: deque[str] = deque(maxlen=256)
         self._ws_conn: Any = None
@@ -554,6 +608,18 @@ class ZerodhaMarketStream(MarketStreamPort):
     def stream_epoch(self) -> str:
         with self._lock:
             return self._epoch
+
+    @property
+    def session_generation(self) -> int:
+        with self._lock:
+            return self._session_generation
+
+    def set_session_generation(self, generation: int) -> None:
+        """Synchronize `StreamEventEnvelope.session_generation` after session token refresh."""
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 1:
+            raise ContractError(f"[ZERODHA] session_generation must be >= 1, got {generation!r}")
+        with self._lock:
+            self._session_generation = generation
 
     @property
     def is_healthy(self) -> bool:
@@ -580,6 +646,12 @@ class ZerodhaMarketStream(MarketStreamPort):
         with self._lock:
             return len(self._subscribed_tokens)
 
+    def reconnect_subscription_frames(self) -> tuple[str, ...]:
+        """Return authoritative reconnect subscription frames from `_subscribed_tokens` SSoT."""
+        with self._lock:
+            token_modes_snap = dict(self._subscribed_tokens)
+        return tuple(build_kite_ws_frames_from_token_modes(token_modes_snap))
+
     def mark_reconciled(self) -> None:
         with self._lock:
             self._recovery_required = False
@@ -593,6 +665,7 @@ class ZerodhaMarketStream(MarketStreamPort):
                 self._last_polled_seq = 0
                 self._recovery_required = False
                 self._last_error = None
+                self._last_order_wire_sig.clear()
                 self._events.clear()
                 self._stop_event.clear()
                 self._started = True
@@ -632,6 +705,15 @@ class ZerodhaMarketStream(MarketStreamPort):
             with contextlib.suppress(Exception):
                 conn.send(message)
 
+    def _prune_topics_for_token_locked(self, target_tok: int) -> None:
+        stale = [
+            existing
+            for existing in self._topics
+            if parse_kite_ws_topic(existing, token_registry=self._token_registry)[1] == target_tok
+        ]
+        for item in stale:
+            self._topics.discard(item)
+
     def subscribe(
         self,
         topics: Sequence[str],
@@ -640,12 +722,15 @@ class ZerodhaMarketStream(MarketStreamPort):
     ) -> tuple[str, ...]:
         del ack_timeout_sec
         cleaned: list[str] = []
-        pending_tokens: dict[int, str] = {}
+        pending_tokens: dict[int, tuple[str, str]] = {}
+        has_order_topic = False
         with self._lock:
             for raw in topics:
-                mode, tok, _canon = parse_kite_ws_topic(raw, token_registry=self._token_registry)
+                mode, tok, canon = parse_kite_ws_topic(raw, token_registry=self._token_registry)
                 if tok > 0:
-                    pending_tokens[tok] = mode
+                    pending_tokens[tok] = (mode, canon)
+                else:
+                    has_order_topic = True
                 cleaned.append(raw.strip())
 
             merged_count = len(set(self._subscribed_tokens) | set(pending_tokens))
@@ -654,13 +739,15 @@ class ZerodhaMarketStream(MarketStreamPort):
                     f"[ZERODHA] Kite WebSocket 3000-instrument limit exceeded: "
                     f"{merged_count} > {MAX_KITE_WS_INSTRUMENTS}"
                 )
-            frames = build_kite_ws_subscription_frames(
-                cleaned,
-                subscribe=True,
-                token_registry=self._token_registry,
+            frames = build_kite_ws_frames_from_token_modes(
+                {tok: mode for tok, (mode, _canon) in pending_tokens.items()}
             )
-            self._subscribed_tokens.update(pending_tokens)
-            self._topics.update(cleaned)
+            for tok, (mode, canon) in pending_tokens.items():
+                self._subscribed_tokens[tok] = mode
+                self._prune_topics_for_token_locked(tok)
+                self._topics.add(f"{mode}:{canon}")
+            if has_order_topic:
+                self._topics.add("orders")
 
         for frame in frames:
             self._emit_wire(frame)
@@ -668,19 +755,25 @@ class ZerodhaMarketStream(MarketStreamPort):
 
     def unsubscribe(self, topics: Sequence[str]) -> tuple[str, ...]:
         cleaned: list[str] = []
+        removed_tokens: list[int] = []
         with self._lock:
             for raw in topics:
-                _mode, tok, _canon = parse_kite_ws_topic(raw, token_registry=self._token_registry)
+                mode, tok, _canon = parse_kite_ws_topic(raw, token_registry=self._token_registry)
                 if tok > 0:
                     self._subscribed_tokens.pop(tok, None)
+                    self._prune_topics_for_token_locked(tok)
+                    if tok not in removed_tokens:
+                        removed_tokens.append(tok)
+                elif mode == "orders":
+                    self._topics.discard("orders")
                 self._topics.discard(raw.strip())
                 cleaned.append(raw.strip())
             if not cleaned:
                 return ()
-            frames = build_kite_ws_subscription_frames(
-                cleaned,
-                subscribe=False,
-                token_registry=self._token_registry,
+            frames = (
+                [json.dumps({"a": "unsubscribe", "v": removed_tokens}, separators=(",", ":"))]
+                if removed_tokens
+                else []
             )
         for frame in frames:
             self._emit_wire(frame)
@@ -690,7 +783,7 @@ class ZerodhaMarketStream(MarketStreamPort):
         self,
         payload: object,
         *,
-        dedup_key: str,
+        dedup_prefix: str,
         coalesceable: bool,
         strategy_scope: str | None = None,
         occurred_at_utc: datetime,
@@ -700,6 +793,7 @@ class ZerodhaMarketStream(MarketStreamPort):
             if oldest.sequence > self._last_polled_seq:
                 self._recovery_required = True
         self._seq += 1
+        dedup_key = f"{dedup_prefix}:{self._epoch}:{self._seq}"
         env = StreamEventEnvelope(
             route=self.route,
             account_id=self.account_id,
@@ -720,6 +814,10 @@ class ZerodhaMarketStream(MarketStreamPort):
     ) -> tuple[StreamEventEnvelope, ...]:
         """Decode binary multi-packet market frame, 1-byte heartbeat, or JSON text postback."""
         if isinstance(raw, str):
+            if len(raw) > self._max_frame_bytes or len(raw.encode("utf-8")) > self._max_frame_bytes:
+                raise ContractError(
+                    f"[ZERODHA] Kite WS text frame exceeds max_frame_bytes {self._max_frame_bytes}B"
+                )
             text = raw.strip()
             if not text:
                 return ()
@@ -746,14 +844,31 @@ class ZerodhaMarketStream(MarketStreamPort):
                     symbol_fallback=f"{exch}:{tsym}",
                 )
                 now_utc = snap.updated_at_utc
-                dedup = (
+                wire_sig = (
+                    snap.status.value,
+                    snap.quantity,
+                    snap.filled_quantity,
+                    snap.price,
+                    snap.avg_fill_price,
+                    str(ord_data.get("exchange_update_timestamp") or ""),
+                    str(ord_data.get("checksum") or ""),
+                    str(ord_data.get("status_message") or ""),
+                )
+                dedup_prefix = (
                     f"{self.route}:ws_ord:{snap.order_id}:{snap.status.value}:"
                     f"{snap.filled_quantity}:{snap.price}"
                 )
                 with self._lock:
+                    if snap.order_id and self._last_order_wire_sig.get(snap.order_id) == wire_sig:
+                        return ()
+                    if snap.order_id:
+                        if len(self._last_order_wire_sig) >= self._max_buffer_size:
+                            oldest_oid = next(iter(self._last_order_wire_sig))
+                            self._last_order_wire_sig.pop(oldest_oid, None)
+                        self._last_order_wire_sig[snap.order_id] = wire_sig
                     env = self._append_envelope_locked(
                         snap,
-                        dedup_key=dedup,
+                        dedup_prefix=dedup_prefix,
                         coalesceable=False,
                         strategy_scope=snap.strategy_id,
                         occurred_at_utc=now_utc,
@@ -761,7 +876,7 @@ class ZerodhaMarketStream(MarketStreamPort):
                 return (env,)
             return ()
 
-        packets = decode_kite_ws_binary_frame(raw)
+        packets = decode_kite_ws_binary_frame(raw, max_frame_bytes=self._max_frame_bytes)
         if not packets:
             with self._lock:
                 self._last_heartbeat_mono = time.monotonic()
@@ -797,7 +912,9 @@ class ZerodhaMarketStream(MarketStreamPort):
                 emitted.append(
                     self._append_envelope_locked(
                         tk_snap,
-                        dedup_key=f"{self.route}:ws_tk:{canon}:{mode}:{exch_ts}:{tk_snap.last_price}",
+                        dedup_prefix=(
+                            f"{self.route}:ws_tk:{canon}:{mode}:{exch_ts}:{tk_snap.last_price}"
+                        ),
                         coalesceable=True,
                         occurred_at_utc=obs_utc,
                     )
@@ -821,7 +938,7 @@ class ZerodhaMarketStream(MarketStreamPort):
                         emitted.append(
                             self._append_envelope_locked(
                                 ob_snap,
-                                dedup_key=f"{self.route}:ws_ob:{canon}:{exch_ts}",
+                                dedup_prefix=f"{self.route}:ws_ob:{canon}:{exch_ts}",
                                 coalesceable=True,
                                 occurred_at_utc=obs_utc,
                             )
@@ -877,14 +994,8 @@ class ZerodhaMarketStream(MarketStreamPort):
                 )
                 with self._lock:
                     self._ws_conn = ws
-                    topics_snap = sorted(self._topics)
-                if topics_snap:
-                    for frame in build_kite_ws_subscription_frames(
-                        topics_snap,
-                        subscribe=True,
-                        token_registry=self._token_registry,
-                    ):
-                        ws.send(frame)
+                for frame in self.reconnect_subscription_frames():
+                    ws.send(frame)
                 backoff = 2.0
                 while not self._stop_event.is_set():
                     raw = ws.recv()
