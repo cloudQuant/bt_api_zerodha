@@ -432,3 +432,128 @@ def test_ocr03_shared_tag_coid_isolation_cross_account_ownership_and_long_tag_re
         assert reconciled.order_id == "OID_HASHED_99"
         assert reconciled.client_order_id == long_coid
         assert writer.lookup_venue_order_id(long_coid, account_id="ACCT_A") == "OID_HASHED_99"
+
+
+# ── OCR-04: Non-Blocking Async Token Resolution & Full Sync/Async Feed Parity ──
+def test_ocr04_async_non_blocking_token_resolution_and_full_sync_async_parity() -> None:
+    from datetime import UTC, datetime
+
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.symbol_codec import InstrumentTokenRegistry
+    from tests.conftest import (
+        TEST_ACCESS_TOKEN,
+        TEST_API_KEY,
+        TEST_API_SECRET,
+        TEST_USER_ID,
+        load_golden,
+        load_golden_text,
+    )
+
+    sync_calls: list[str] = []
+    async_calls: list[httpx.Request] = []
+
+    def _sync_forbid_handler(req: httpx.Request) -> httpx.Response:
+        sync_calls.append(req.url.path)
+        if req.url.path == "/quote/ltp":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"NSE:NEWSTOCK": {"instrument_token": 999001, "last_price": 500.0}},
+                },
+            )
+        return httpx.Response(200, text=load_golden_text("positions.json"))
+
+    class _MockAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            async_calls.append(request)
+            path = request.url.path
+            if path == "/quote/ltp":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {"NSE:NEWSTOCK": {"instrument_token": 999001, "last_price": 500.0}},
+                    },
+                )
+            if path.startswith("/instruments/historical/"):
+                return httpx.Response(200, text=load_golden_text("historical_candles.json"))
+            if path == "/user/margins/equity":
+                margins = load_golden("margins.json")
+                return httpx.Response(
+                    200, json={"status": "success", "data": margins["data"]["equity"]}
+                )
+            if path == "/portfolio/positions":
+                return httpx.Response(200, text=load_golden_text("positions.json"))
+            return httpx.Response(404, json={"status": "error", "message": path})
+
+    async def _run() -> None:
+        empty_reg = InstrumentTokenRegistry(initial={})
+        async with ZerodhaRequestDataStock(
+            environment="paper",
+            api_key=TEST_API_KEY,
+            api_secret=TEST_API_SECRET,
+            access_token=TEST_ACCESS_TOKEN,
+            user_id=TEST_USER_ID,
+            token_registry=empty_reg,
+            rate_limiter=RateLimiter([]),
+            transport=httpx.MockTransport(_sync_forbid_handler),
+            async_transport=_MockAsyncTransport(),
+        ) as feed:
+            # 1. async_get_kline on uncached symbol MUST resolve token via async_transport ONLY
+            from_utc = datetime(2026, 12, 10, 4, 0, 0, tzinfo=UTC)  # 09:30:00 IST
+            to_utc = datetime(2026, 12, 10, 4, 30, 0, tzinfo=UTC)  # 10:00:00 IST
+            k_resp = await feed.async_get_kline(
+                "NSE:NEWSTOCK",
+                "1m",
+                count=3,
+                from_dt=from_utc,
+                to_dt=to_utc,
+                continuous="false",
+                oi="false",
+            )
+            k_resp.init_data()
+            assert len(k_resp.get_data()) == 3
+            assert sync_calls == []
+            assert empty_reg.get_token("NSE:NEWSTOCK") == 999001
+            hist_req = async_calls[-1]
+            assert hist_req.url.path == "/instruments/historical/999001/minute"
+            q_str = hist_req.url.query.decode("utf-8")
+            assert "2026-12-10+09%3A30%3A00" in q_str or "2026-12-10+09:30:00" in q_str
+            assert "continuous=0" in q_str and "oi=0" in q_str
+
+            # 2. async_get_balance & async_get_account honor segment='equity'
+            b_resp = await feed.async_get_balance(segment="equity")
+            b_resp.init_data()
+            assert b_resp.get_data()[0].get_available_margin() == pytest.approx(245000.5)
+
+            a_resp = await feed.async_get_account(segment="equity")
+            a_resp.init_data()
+            assert a_resp.get_data()[0].get_total_available_margin() == pytest.approx(245000.5)
+
+            # 3. async_get_tick honors mode='ltp' and rejects invalid mode
+            t_resp = await feed.async_get_tick("NSE:NEWSTOCK", mode="ltp")
+            t_resp.init_data()
+            assert t_resp.get_data()[0].get_last_price() == pytest.approx(500.0)
+
+            with pytest.raises(ContractError, match="quote mode"):
+                feed.get_tick("NSE:NEWSTOCK", mode="invalid_mode")
+            with pytest.raises(ContractError, match="quote mode"):
+                await feed.async_get_tick("NSE:NEWSTOCK", mode="invalid_mode")
+
+            # 4. get_position & async_get_position honor bucket='day' and reject invalid bucket
+            p_resp = await feed.async_get_position(bucket="day")
+            p_resp.init_data()
+            assert len(p_resp.get_data()) == 1
+
+            with pytest.raises(ContractError, match="bucket"):
+                feed.get_position(bucket="bogus")
+            with pytest.raises(ContractError, match="bucket"):
+                await feed.async_get_position(bucket="bogus")
+
+            with pytest.raises(ContractError, match="count"):
+                await feed.async_get_kline("NSE:NEWSTOCK", "1m", count=0)
+
+    asyncio.run(_run())

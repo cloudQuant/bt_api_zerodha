@@ -102,9 +102,18 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
         return f"{exch}:{tsym}"
 
-    def _resolve_instrument_token(self, symbol_or_token: str | int) -> tuple[str, int]:
-        """Resolve `<EXCHANGE>:<TRADINGSYMBOL>` or numeric `instrument_token` for Historical API."""
-        if isinstance(symbol_or_token, int) and not isinstance(symbol_or_token, bool):
+    def _register_quote_tokens(self, raw: Any) -> None:
+        if isinstance(raw, Mapping) and isinstance(raw.get("data"), Mapping):
+            for sym_key, quote_obj in raw["data"].items():
+                if isinstance(quote_obj, Mapping):
+                    tok_dec = to_decimal(quote_obj.get("instrument_token"), "0")
+                    if tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
+                        self._token_registry.register(str(sym_key), int(tok_dec))
+
+    def _check_cached_or_numeric_token(self, symbol_or_token: str | int) -> tuple[str, int | None]:
+        if isinstance(symbol_or_token, bool):
+            raise ContractError(f"[ZERODHA] instrument_token must not be bool: {symbol_or_token!r}")
+        if isinstance(symbol_or_token, int):
             if symbol_or_token <= 0:
                 raise ContractError(
                     f"[ZERODHA] instrument_token must be > 0, got {symbol_or_token}"
@@ -119,39 +128,91 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
             return sym, tok_int
 
         canon = self._canonical_symbol(raw)
-        cached_tok = self._token_registry.get_token(canon)
-        if cached_tok is not None:
-            return canon, cached_tok
+        return canon, self._token_registry.get_token(canon)
 
-        ltp_resp = self.get_quote([canon], mode="ltp")
-        ltp_raw = ltp_resp.get_input_data()
+    def _extract_resolved_token_from_ltp(self, canon: str, ltp_raw: Any) -> int:
         if isinstance(ltp_raw, Mapping) and is_zerodha_payload_success(ltp_raw):
-            data = ltp_raw.get("data")
-            if isinstance(data, Mapping) and isinstance(data.get(canon), Mapping):
-                tok_val = data[canon].get("instrument_token")
-                tok_dec = to_decimal(tok_val, "0")
-                if tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
-                    resolved_tok = int(tok_dec)
-                    self._token_registry.register(canon, resolved_tok)
-                    return canon, resolved_tok
-
+            self._register_quote_tokens(ltp_raw)
+            cached = self._token_registry.get_token(canon)
+            if cached is not None:
+                return cached
         raise ContractError(
             f"[ZERODHA] Unknown instrument_token for {canon!r}; load /instruments CSV first "
             "or register the token via register_instrument_token()"
         )
+
+    def _resolve_instrument_token(self, symbol_or_token: str | int) -> tuple[str, int]:
+        """Resolve `<EXCHANGE>:<TRADINGSYMBOL>` or numeric `instrument_token` for Historical API."""
+        canon, cached_tok = self._check_cached_or_numeric_token(symbol_or_token)
+        if cached_tok is not None:
+            return canon, cached_tok
+        ltp_resp = self.get_quote([canon], mode="ltp")
+        return canon, self._extract_resolved_token_from_ltp(canon, ltp_resp.get_input_data())
+
+    async def _async_resolve_instrument_token(self, symbol_or_token: str | int) -> tuple[str, int]:
+        """Non-blocking async `instrument_token` resolution without sync HTTP on event loop."""
+        canon, cached_tok = self._check_cached_or_numeric_token(symbol_or_token)
+        if cached_tok is not None:
+            return canon, cached_tok
+        ltp_resp = await self.async_request(
+            "market_quote_ltp",
+            params=[("i", canon)],
+            operation_kind="read",
+        )
+        return canon, self._extract_resolved_token_from_ltp(canon, ltp_resp.get_input_data())
+
+    @staticmethod
+    def _normalize_margin_segment(segment: Any) -> str | None:
+        if segment is None or not str(segment).strip():
+            return None
+        seg = str(segment).strip().lower()
+        if seg not in {"equity", "commodity"}:
+            raise ContractError(
+                f"[ZERODHA] Unsupported margin segment {segment!r}; "
+                "expected 'equity' or 'commodity'"
+            )
+        return seg
+
+    @staticmethod
+    def _resolve_quote_mode_endpoint(mode: Any, *, batch_size: int = 1) -> str:
+        norm_mode = str(mode if mode is not None else "full").strip().lower() or "full"
+        if norm_mode == "full":
+            if batch_size > 500:
+                raise ContractError("[ZERODHA] GET /quote accepts at most 500 instruments per call")
+            return "market_quote"
+        if norm_mode == "ohlc":
+            if batch_size > 1000:
+                raise ContractError(
+                    "[ZERODHA] GET /quote/ohlc accepts at most 1000 instruments per call"
+                )
+            return "market_quote_ohlc"
+        if norm_mode == "ltp":
+            if batch_size > 1000:
+                raise ContractError(
+                    "[ZERODHA] GET /quote/ltp accepts at most 1000 instruments per call"
+                )
+            return "market_quote_ltp"
+        raise ContractError(
+            f"[ZERODHA] Unsupported quote mode {mode!r}; expected 'full', 'ohlc', or 'ltp'"
+        )
+
+    @staticmethod
+    def _normalize_position_bucket(bucket: Any) -> str:
+        norm = str(bucket if bucket is not None else "net").strip().lower() or "net"
+        if norm not in {"net", "day"}:
+            raise ContractError(
+                f"[ZERODHA] Unsupported portfolio position bucket {bucket!r}; "
+                "expected 'net' or 'day'"
+            )
+        return norm
 
     # ------------------------------------------------------------------
     # 1. Funds, Margins & Account (`GET /user/margins*`)
     # ------------------------------------------------------------------
     def get_margins(self, segment: str | None = None) -> RequestData:
         """Call `GET /user/margins` or `GET /user/margins/{segment}` (`equity` | `commodity`)."""
-        if segment is not None and str(segment).strip():
-            seg = str(segment).strip().lower()
-            if seg not in {"equity", "commodity"}:
-                raise ContractError(
-                    f"[ZERODHA] Unsupported margin segment {segment!r}; "
-                    "expected 'equity' or 'commodity'"
-                )
+        seg = self._normalize_margin_segment(segment)
+        if seg is not None:
             return self.request(
                 "user_margins_segment",
                 path_params={"segment": seg},
@@ -160,7 +221,7 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         return self.request("user_margins", operation_kind="read")
 
     def get_balance(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> RequestData:
-        segment = kwargs.get("segment")
+        seg = self._normalize_margin_segment(kwargs.get("segment"))
         acct_id = str(kwargs.get("account_id") or self.user_id or "")
 
         def _norm(raw: Any, extra: dict[str, Any]) -> tuple[list[ZerodhaBalanceData], bool]:
@@ -171,15 +232,12 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
                     asset_type=self.asset_type,
                     has_been_json_encoded=True,
                     account_id=acct_id or extra.get("account_id"),
-                    segment=str(segment) if segment else None,
+                    segment=seg,
                 ).init_data()
             ]
             return items, is_zerodha_payload_success(raw)
 
-        if segment:
-            seg = str(segment).strip().lower()
-            if seg not in {"equity", "commodity"}:
-                raise ContractError(f"[ZERODHA] Invalid margin segment {segment!r}")
+        if seg is not None:
             return self.request(
                 "user_margins_segment",
                 path_params={"segment": seg},
@@ -197,20 +255,30 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
     async def async_get_balance(
         self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
+        seg = self._normalize_margin_segment(kwargs.get("segment"))
         acct_id = str(kwargs.get("account_id") or self.user_id or "")
 
-        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBalanceData], bool]:
+        def _norm(raw: Any, extra: dict[str, Any]) -> tuple[list[ZerodhaBalanceData], bool]:
             items = [
                 ZerodhaBalanceData(
                     raw,
                     symbol_name=str(symbol or "INR"),
                     asset_type=self.asset_type,
                     has_been_json_encoded=True,
-                    account_id=acct_id,
+                    account_id=acct_id or extra.get("account_id"),
+                    segment=seg,
                 ).init_data()
             ]
             return items, is_zerodha_payload_success(raw)
 
+        if seg is not None:
+            return await self.async_request(
+                "user_margins_segment",
+                path_params={"segment": seg},
+                extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+                operation_kind="read",
+                normalize_func=_norm,
+            )
         return await self.async_request(
             "user_margins",
             extra_data=extra_data if isinstance(extra_data, Mapping) else None,
@@ -219,20 +287,30 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         )
 
     def get_account(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> RequestData:
+        seg = self._normalize_margin_segment(kwargs.get("segment"))
         acct_id = str(kwargs.get("account_id") or self.user_id or "")
 
-        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
+        def _norm(raw: Any, extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
             items = [
                 ZerodhaAccountData(
                     raw,
                     symbol_name=str(symbol or "INR"),
                     asset_type=self.asset_type,
                     has_been_json_encoded=True,
-                    account_id=acct_id,
+                    account_id=acct_id or extra.get("account_id"),
+                    segment=seg,
                 ).init_data()
             ]
             return items, is_zerodha_payload_success(raw)
 
+        if seg is not None:
+            return self.request(
+                "user_margins_segment",
+                path_params={"segment": seg},
+                extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+                operation_kind="read",
+                normalize_func=_norm,
+            )
         return self.request(
             "user_margins",
             extra_data=extra_data if isinstance(extra_data, Mapping) else None,
@@ -243,20 +321,30 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
     async def async_get_account(
         self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
+        seg = self._normalize_margin_segment(kwargs.get("segment"))
         acct_id = str(kwargs.get("account_id") or self.user_id or "")
 
-        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
+        def _norm(raw: Any, extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
             items = [
                 ZerodhaAccountData(
                     raw,
                     symbol_name=str(symbol or "INR"),
                     asset_type=self.asset_type,
                     has_been_json_encoded=True,
-                    account_id=acct_id,
+                    account_id=acct_id or extra.get("account_id"),
+                    segment=seg,
                 ).init_data()
             ]
             return items, is_zerodha_payload_success(raw)
 
+        if seg is not None:
+            return await self.async_request(
+                "user_margins_segment",
+                path_params={"segment": seg},
+                extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+                operation_kind="read",
+                normalize_func=_norm,
+            )
         return await self.async_request(
             "user_margins",
             extra_data=extra_data if isinstance(extra_data, Mapping) else None,
@@ -278,83 +366,57 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         if not raw_list:
             raise ContractError("[ZERODHA] get_quote requires at least one symbol")
         canon_list = [self._canonical_symbol(s) for s in raw_list]
-
-        norm_mode = str(mode or "full").strip().lower()
-        if norm_mode == "full":
-            if len(canon_list) > 500:
-                raise ContractError("[ZERODHA] GET /quote accepts at most 500 instruments per call")
-            key = "market_quote"
-        elif norm_mode == "ohlc":
-            if len(canon_list) > 1000:
-                raise ContractError(
-                    "[ZERODHA] GET /quote/ohlc accepts at most 1000 instruments per call"
-                )
-            key = "market_quote_ohlc"
-        elif norm_mode == "ltp":
-            if len(canon_list) > 1000:
-                raise ContractError(
-                    "[ZERODHA] GET /quote/ltp accepts at most 1000 instruments per call"
-                )
-            key = "market_quote_ltp"
-        else:
-            raise ContractError(
-                f"[ZERODHA] Unsupported quote mode {mode!r}; expected 'full', 'ohlc', or 'ltp'"
-            )
+        key = self._resolve_quote_mode_endpoint(mode, batch_size=len(canon_list))
 
         resp = self.request(
             key,
             params=[("i", sym) for sym in canon_list],
             operation_kind="read",
         )
-        raw = resp.get_input_data()
-        if isinstance(raw, Mapping) and isinstance(raw.get("data"), Mapping):
-            for sym_key, quote_obj in raw["data"].items():
-                if isinstance(quote_obj, Mapping):
-                    tok_dec = to_decimal(quote_obj.get("instrument_token"), "0")
-                    if tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
-                        self._token_registry.register(str(sym_key), int(tok_dec))
+        self._register_quote_tokens(resp.get_input_data())
         return resp
 
     def get_tick(self, symbol: Any, extra_data: Any = None, **kwargs: Any) -> RequestData:
         canon = self._canonical_symbol(str(symbol))
-        mode = str(kwargs.get("mode") or "full").strip().lower()
-        endpoint_key = (
-            "market_quote_ltp"
-            if mode == "ltp"
-            else ("market_quote_ohlc" if mode == "ohlc" else "market_quote")
-        )
+        endpoint_key = self._resolve_quote_mode_endpoint(kwargs.get("mode"), batch_size=1)
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaTickerData], bool]:
+            self._register_quote_tokens(raw)
             items = [ZerodhaTickerData(raw, canon, self.asset_type, True).init_data()]
             return items, is_zerodha_payload_success(raw)
 
         extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
-        return self.request(
+        resp = self.request(
             endpoint_key,
             params=[("i", canon)],
             extra_data={"symbol_name": canon, **extra_map},
             operation_kind="read",
             normalize_func=_norm,
         )
+        self._register_quote_tokens(resp.get_input_data())
+        return resp
 
     async def async_get_tick(
         self, symbol: Any, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
-        del kwargs
         canon = self._canonical_symbol(str(symbol))
+        endpoint_key = self._resolve_quote_mode_endpoint(kwargs.get("mode"), batch_size=1)
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaTickerData], bool]:
+            self._register_quote_tokens(raw)
             items = [ZerodhaTickerData(raw, canon, self.asset_type, True).init_data()]
             return items, is_zerodha_payload_success(raw)
 
         extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
-        return await self.async_request(
-            "market_quote",
+        resp = await self.async_request(
+            endpoint_key,
             params=[("i", canon)],
             extra_data={"symbol_name": canon, **extra_map},
             operation_kind="read",
             normalize_func=_norm,
         )
+        self._register_quote_tokens(resp.get_input_data())
+        return resp
 
     def get_depth(
         self, symbol: Any, count: int = 5, extra_data: Any = None, **kwargs: Any
@@ -419,23 +481,24 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
     # ------------------------------------------------------------------
     # 3. Historical Candle Data (`GET /instruments/historical/:token/:interval`)
     # ------------------------------------------------------------------
-    def get_historical_candles(
-        self,
-        symbol_or_token: str | int,
-        timeframe: str,
+    @staticmethod
+    def _build_historical_candle_query(
         *,
-        from_dt: datetime | str | None = None,
-        to_dt: datetime | str | None = None,
-        count: int = 100,
-        continuous: bool = False,
-        oi: bool = False,
-        extra_data: Mapping[str, Any] | None = None,
-    ) -> RequestData:
-        """Call `GET /instruments/historical/{instrument_token}/{interval}`."""
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            raise ContractError(f"[ZERODHA] count must be a positive integer, got {count!r}")
+        timeframe: str,
+        count: Any,
+        from_dt: Any,
+        to_dt: Any,
+        continuous: Any,
+        oi: Any,
+    ) -> tuple[str, dict[str, Any]]:
+        cnt_int = parse_strict_int(count, field_name="count", min_value=1)
         kite_interval, bar_sec, max_days = resolve_kite_candle_interval(timeframe)
-        canon_sym, tok_int = self._resolve_instrument_token(symbol_or_token)
+        cont_bool = (
+            parse_strict_bool(continuous, field_name="continuous")
+            if continuous is not None
+            else False
+        )
+        oi_bool = parse_strict_bool(oi, field_name="oi") if oi is not None else False
 
         now_utc = datetime.now(UTC)
         if to_dt is None:
@@ -449,7 +512,7 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
             end_utc = now_utc
 
         if from_dt is None:
-            est_days = max(3, int((count * bar_sec) / 21600) + 4)
+            est_days = max(3, int((cnt_int * bar_sec) / 21600) + 4)
             bounded_days = min(est_days, max_days)
             from_str = format_kite_ist_datetime(end_utc - timedelta(days=bounded_days))
         elif isinstance(from_dt, datetime):
@@ -457,12 +520,35 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         else:
             from_str = str(from_dt).strip()
 
-        query_params: dict[str, Any] = {
+        return kite_interval, {
             "from": from_str,
             "to": to_str,
-            "continuous": 1 if continuous else 0,
-            "oi": 1 if oi else 0,
+            "continuous": 1 if cont_bool else 0,
+            "oi": 1 if oi_bool else 0,
         }
+
+    def get_historical_candles(
+        self,
+        symbol_or_token: str | int,
+        timeframe: str,
+        *,
+        from_dt: datetime | str | None = None,
+        to_dt: datetime | str | None = None,
+        count: int = 100,
+        continuous: bool = False,
+        oi: bool = False,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> RequestData:
+        """Call `GET /instruments/historical/{instrument_token}/{interval}`."""
+        kite_interval, query_params = self._build_historical_candle_query(
+            timeframe=timeframe,
+            count=count,
+            from_dt=from_dt,
+            to_dt=to_dt,
+            continuous=continuous,
+            oi=oi,
+        )
+        canon_sym, tok_int = self._resolve_instrument_token(symbol_or_token)
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBarData], bool]:
             rows = extract_zerodha_candle_rows(raw)
@@ -486,14 +572,24 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
+        cont_flag = (
+            parse_strict_bool(kwargs["continuous"], field_name="continuous")
+            if kwargs.get("continuous") is not None
+            else False
+        )
+        oi_flag = (
+            parse_strict_bool(kwargs["oi"], field_name="oi")
+            if kwargs.get("oi") is not None
+            else False
+        )
         return self.get_historical_candles(
             symbol,
             period,
             from_dt=kwargs.get("from_dt"),
             to_dt=kwargs.get("to_dt"),
             count=count,
-            continuous=bool(kwargs.get("continuous", False)),
-            oi=bool(kwargs.get("oi", False)),
+            continuous=cont_flag,
+            oi=oi_flag,
             extra_data=extra_data if isinstance(extra_data, Mapping) else None,
         )
 
@@ -505,17 +601,15 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        kite_interval, bar_sec, max_days = resolve_kite_candle_interval(period)
-        canon_sym, tok_int = self._resolve_instrument_token(symbol)
-        now_utc = datetime.now(UTC)
-        est_days = min(max(3, int((count * bar_sec) / 21600) + 4), max_days)
-        default_from = format_kite_ist_datetime(now_utc - timedelta(days=est_days))
-        query_params = {
-            "from": str(kwargs.get("from_dt") or default_from),
-            "to": str(kwargs.get("to_dt") or format_kite_ist_datetime(now_utc)),
-            "continuous": 1 if kwargs.get("continuous") else 0,
-            "oi": 1 if kwargs.get("oi") else 0,
-        }
+        kite_interval, query_params = self._build_historical_candle_query(
+            timeframe=period,
+            count=count,
+            from_dt=kwargs.get("from_dt"),
+            to_dt=kwargs.get("to_dt"),
+            continuous=kwargs.get("continuous"),
+            oi=kwargs.get("oi"),
+        )
+        canon_sym, tok_int = await self._async_resolve_instrument_token(symbol)
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBarData], bool]:
             rows = extract_zerodha_candle_rows(raw)
@@ -1101,7 +1195,7 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
     def get_position(
         self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
-        bucket = str(kwargs.get("bucket") or "net").strip().lower()
+        bucket = self._normalize_position_bucket(kwargs.get("bucket"))
         sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaPositionData], bool]:
@@ -1131,12 +1225,12 @@ class ZerodhaRequestDataStock(ZerodhaRequestData):
     async def async_get_position(
         self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
     ) -> RequestData:
-        del kwargs
+        bucket = self._normalize_position_bucket(kwargs.get("bucket"))
         sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
 
         def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaPositionData], bool]:
             data = raw.get("data") if isinstance(raw, Mapping) else raw
-            rows = data.get("net") if isinstance(data, Mapping) else data
+            rows = data.get(bucket) if isinstance(data, Mapping) else data
             if not isinstance(rows, list):
                 return [], is_zerodha_payload_success(raw)
             out: list[ZerodhaPositionData] = []
