@@ -22,7 +22,34 @@ __all__ = [
 ]
 
 
+def _match_instrument_rows(
+    rows: Sequence[Mapping[str, Any]],
+    want: str,
+) -> Mapping[str, Any]:
+    for r in rows:
+        raw_exch = str(r.get("exchange") or r.get("segment") or "").strip().upper()
+        try:
+            exch = normalize_zerodha_exchange(raw_exch) if raw_exch else ""
+        except Exception:
+            exch = raw_exch
+        tsym = str(r.get("tradingsymbol") or "").strip().upper()
+        tok = str(r.get("instrument_token") or "").strip()
+        if want in {f"{exch}:{tsym}", f"{raw_exch}:{tsym}", tok}:
+            return r
+    if ":" not in want:
+        tsym_matches = [
+            r for r in rows if str(r.get("tradingsymbol") or "").strip().upper() == want
+        ]
+        distinct_exchanges = {
+            str(r.get("exchange") or r.get("segment") or "").strip().upper() for r in tsym_matches
+        }
+        if len(tsym_matches) == 1 or (tsym_matches and len(distinct_exchanges) == 1):
+            return tsym_matches[0]
+    return {}
+
+
 def _extract_instrument_row(raw: Any, *, target_symbol: str | None = None) -> Mapping[str, Any]:
+    want = target_symbol.strip().upper() if target_symbol and target_symbol.strip() else None
     rows: Sequence[Mapping[str, Any]] = ()
     if isinstance(raw, str | bytes):
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -39,19 +66,14 @@ def _extract_instrument_row(raw: Any, *, target_symbol: str | None = None) -> Ma
         if isinstance(data_list, list):
             rows = [r for r in data_list if isinstance(r, Mapping)]
         else:
+            if want and ("tradingsymbol" in raw or "instrument_token" in raw):
+                return _match_instrument_rows([raw], want)
             return raw
 
     if not rows:
         return {}
-    if target_symbol:
-        want = target_symbol.strip().upper()
-        for r in rows:
-            exch = str(r.get("exchange") or "").strip().upper()
-            tsym = str(r.get("tradingsymbol") or "").strip().upper()
-            tok = str(r.get("instrument_token") or "").strip()
-            if want in {f"{exch}:{tsym}", tsym, tok}:
-                return r
-        return {}
+    if want:
+        return _match_instrument_rows(rows, want)
     return rows[0]
 
 

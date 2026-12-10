@@ -33,12 +33,32 @@ __all__ = [
 ]
 
 
+def _match_position_rows_by_symbol(
+    rows: list[Mapping[str, Any]],
+    want: str,
+) -> Mapping[str, Any]:
+    for r in rows:
+        exch = str(r.get("exchange") or "").strip().upper()
+        tsym = str(r.get("tradingsymbol") or "").strip().upper()
+        if f"{exch}:{tsym}" == want:
+            return r
+    if ":" not in want:
+        suffix_matches = [
+            r for r in rows if str(r.get("tradingsymbol") or "").strip().upper() == want
+        ]
+        distinct_exchanges = {str(r.get("exchange") or "").strip().upper() for r in suffix_matches}
+        if suffix_matches and len(distinct_exchanges) == 1:
+            return suffix_matches[0]
+    return {}
+
+
 def extract_zerodha_position_row(
     raw: Any,
     *,
     target_symbol: str | None = None,
     bucket: str = "net",
 ) -> Mapping[str, Any]:
+    want = target_symbol.strip().upper() if target_symbol and target_symbol.strip() else None
     rows: list[Mapping[str, Any]] = []
     if isinstance(raw, list):
         rows = [r for r in raw if isinstance(r, Mapping)]
@@ -49,24 +69,23 @@ def extract_zerodha_position_row(
             if isinstance(selected, list):
                 rows = [r for r in selected if isinstance(r, Mapping)]
             else:
-                return dict(data_val)
+                single = dict(data_val)
+                if want and "tradingsymbol" in single:
+                    return _match_position_rows_by_symbol([single], want)
+                return single
         elif isinstance(data_val, list):
             rows = [r for r in data_val if isinstance(r, Mapping)]
         elif isinstance(raw.get(bucket), list):
             rows = [r for r in raw[bucket] if isinstance(r, Mapping)]
         else:
+            if want and "tradingsymbol" in raw:
+                return _match_position_rows_by_symbol([raw], want)
             return raw
 
     if not rows:
         return {}
-    if target_symbol:
-        want = target_symbol.strip().upper()
-        for r in rows:
-            exch = str(r.get("exchange") or "").strip().upper()
-            tsym = str(r.get("tradingsymbol") or "").strip().upper()
-            if f"{exch}:{tsym}" == want or tsym == want:
-                return r
-        return {}
+    if want:
+        return _match_position_rows_by_symbol(rows, want)
     return rows[0]
 
 
@@ -102,9 +121,16 @@ class ZerodhaPositionData(ZerodhaFrozenContainerMixin, PositionData):
             )
             self.has_been_json_encoded = True
 
+        eff_target = (
+            self._target_symbol
+            if (self._target_symbol and self._target_symbol.strip())
+            else (
+                self.symbol_name.strip() if self.symbol_name and self.symbol_name.strip() else None
+            )
+        )
         row = extract_zerodha_position_row(
             self.position_data,
-            target_symbol=self._target_symbol,
+            target_symbol=eff_target,
             bucket=self._bucket,
         )
         exch = str(row.get("exchange") or "").strip().upper()

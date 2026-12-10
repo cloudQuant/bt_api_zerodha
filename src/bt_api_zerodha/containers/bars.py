@@ -75,8 +75,8 @@ def project_zerodha_bar_snapshots(
             timeframe=timeframe,
             open_time_utc=open_dt,
             open=o_px,
-            high=max(h_px, o_px, c_px),
-            low=min(l_px, o_px, c_px),
+            high=max(o_px, h_px, l_px, c_px),
+            low=min(o_px, h_px, l_px, c_px),
             close=c_px,
             volume=vol,
             is_closed=True,
@@ -118,10 +118,15 @@ class ZerodhaBarData(ZerodhaFrozenContainerMixin, BarData):
             self.server_time = ts
             self.open_time = ts
             self.close_time = ts
-            self.open_price = opt_decimal_float(row[1])
-            self.high_price = opt_decimal_float(row[2])
-            self.low_price = opt_decimal_float(row[3])
-            self.close_price = opt_decimal_float(row[4])
+            o_px = opt_decimal_float(row[1])
+            h_px = opt_decimal_float(row[2])
+            l_px = opt_decimal_float(row[3])
+            c_px = opt_decimal_float(row[4])
+            defined_px = [v for v in (o_px, h_px, l_px, c_px) if v is not None]
+            self.open_price = o_px
+            self.high_price = max(defined_px) if defined_px else h_px
+            self.low_price = min(defined_px) if defined_px else l_px
+            self.close_price = c_px
             self.volume = opt_decimal_float(row[5])
             self.base_asset_volume = self.volume
             self.open_interest = opt_decimal_float(row[6]) if len(row) >= 7 else None
@@ -129,9 +134,18 @@ class ZerodhaBarData(ZerodhaFrozenContainerMixin, BarData):
         self.has_been_init_data = True
         return self
 
+    def get_open_interest(self) -> float | None:
+        if not self.has_been_init_data:
+            self.init_data()
+        return self.open_interest
+
     def get_all_data(self) -> dict[str, Any]:
         if not self.has_been_init_data:
             self.init_data()
         if self.all_data is not None:
-            return dict(self.all_data)
-        return dict(super().get_all_data())
+            data = dict(self.all_data)
+            data["open_interest"] = self.open_interest
+            return data
+        data = dict(super().get_all_data())
+        data["open_interest"] = self.open_interest
+        return data

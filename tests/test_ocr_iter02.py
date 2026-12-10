@@ -799,3 +799,98 @@ def test_ocr05_paper_product_isolation_sl_slm_ioc_fok_and_partial_fill_vwap() ->
         tcs_pos = [p for p in drv.fetch_positions("AB1234") if p.symbol == "NSE:TCS"]
         assert len(tcs_pos) == 1
         assert tcs_pos[0].quantity == Decimal("10")
+
+
+# ── OCR-06: Container Cross-Symbol Isolation, Depth BBO Aggregation & Bar OI ──
+def test_ocr06_container_cross_symbol_isolation_depth_bbo_aggregation_and_bar_oi() -> None:
+    from decimal import Decimal
+
+    from bt_api_zerodha.containers import (
+        ZerodhaBarData,
+        ZerodhaOrderBookData,
+        ZerodhaPositionData,
+        ZerodhaSymbolData,
+        ZerodhaTickerData,
+    )
+    from tests.conftest import load_golden_text
+
+    # 1. ZerodhaPositionData(positions_json, "NSE:TCS") MUST NOT contaminate with NSE:INFY
+    missing_pos = ZerodhaPositionData(
+        load_golden_text("positions.json"),
+        "NSE:TCS",
+        "STK",
+        False,
+    ).init_data()
+    assert missing_pos.get_position_volume() == pytest.approx(0.0)
+    assert missing_pos.get_position_side() == "NET"
+
+    # Ambiguous bare symbol 'SBIN' across NSE + BSE rows returns empty instead of wrong exchange
+    dual_sbin = {
+        "data": {
+            "net": [
+                {"exchange": "BSE", "tradingsymbol": "SBIN", "quantity": 12, "average_price": 800},
+                {"exchange": "NSE", "tradingsymbol": "SBIN", "quantity": 25, "average_price": 810},
+            ]
+        }
+    }
+    amb_pos = ZerodhaPositionData(dual_sbin, "SBIN", "STK", True).init_data()
+    assert amb_pos.get_position_volume() == pytest.approx(0.0)
+    exact_nse = ZerodhaPositionData(dual_sbin, "NSE:SBIN", "STK", True).init_data()
+    assert exact_nse.get_position_volume() == pytest.approx(25.0)
+
+    csv_dual = (
+        "instrument_token,tradingsymbol,tick_size,lot_size,exchange\n"
+        "779521,SBIN,0.05,1,NSE\n"
+        "128028676,SBIN,0.05,1,BSE\n"
+    )
+    amb_sym = ZerodhaSymbolData(csv_dual, False, target_symbol="SBIN").init_data()
+    assert amb_sym.instrument_token is None
+    bse_sym = ZerodhaSymbolData(csv_dual, False, target_symbol="BSE:SBIN").init_data()
+    assert bse_sym.instrument_token == 128028676
+
+    # 2. Split depth levels at top bid/ask aggregate identically in TickerData & OrderBookData
+    split_quote = {
+        "status": "success",
+        "data": {
+            "NSE:INFY": {
+                "instrument_token": 408065,
+                "last_price": 1548.5,
+                "depth": {
+                    "buy": [
+                        {"price": 1548.45, "quantity": 120, "orders": 2},
+                        {"price": 1548.45, "quantity": 80, "orders": 3},
+                    ],
+                    "sell": [
+                        {"price": 1548.50, "quantity": 40, "orders": 1},
+                        {"price": 1548.50, "quantity": 55, "orders": 2},
+                    ],
+                },
+            }
+        },
+    }
+    tk = ZerodhaTickerData(split_quote, "NSE:INFY", "STK", True).init_data()
+    ob = ZerodhaOrderBookData(split_quote, "NSE:INFY", "STK", True).init_data()
+    assert tk.extract_decimals_inr()["bid_size"] == Decimal("200")
+    assert tk.extract_decimals_inr()["ask_size"] == Decimal("95")
+    assert tk.get_bid_volume() == pytest.approx(ob.get_bid_volume_list()[0])
+    assert tk.get_ask_volume() == pytest.approx(ob.get_ask_volume_list()[0])
+
+    # 3. ZerodhaBarData & project_zerodha_bar_snapshots clamp full OHLC envelope & export OI
+    from bt_api_zerodha.containers.bars import project_zerodha_bar_snapshots
+
+    inverted_row = [["2026-12-10T09:15:00+0530", 1545.0, 1543.0, 1550.0, 1548.0, 12000, 350000]]
+    bar = ZerodhaBarData(inverted_row, "NFO:NIFTY26DECFUT", "STK", True).init_data()
+    bar.freeze()
+    assert bar.get_high_price() == pytest.approx(1550.0)
+    assert bar.get_low_price() == pytest.approx(1543.0)
+    assert bar.get_open_interest() == pytest.approx(350000.0)
+    assert bar.get_all_data()["open_interest"] == pytest.approx(350000.0)
+    bar_snaps = project_zerodha_bar_snapshots(
+        inverted_row,
+        route="ZERODHA___STK",
+        symbol="NFO:NIFTY26DECFUT",
+        timeframe="1m",
+    )
+    assert len(bar_snaps) == 1
+    assert bar_snaps[0].high == Decimal("1550.0")
+    assert bar_snaps[0].low == Decimal("1543.0")

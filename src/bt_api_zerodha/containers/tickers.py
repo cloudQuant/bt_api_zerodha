@@ -189,26 +189,30 @@ class ZerodhaTickerData(ZerodhaFrozenContainerMixin, TickerData):
         raw_buys = (depth_src.get("buy") if depth_src is not None else None) or []
         raw_sells = (depth_src.get("sell") if depth_src is not None else None) or []
 
-        valid_buys = [
-            (px, to_decimal(b.get("quantity"), "0"))
-            for b in raw_buys
-            if isinstance(b, Mapping)
-            and (px := _conv(b.get("price"))) is not None
-            and to_decimal(b.get("quantity"), "0") > Decimal("0")
-        ]
-        valid_sells = [
-            (px, to_decimal(s.get("quantity"), "0"))
-            for s in raw_sells
-            if isinstance(s, Mapping)
-            and (px := _conv(s.get("price"))) is not None
-            and to_decimal(s.get("quantity"), "0") > Decimal("0")
-        ]
-        if valid_buys:
-            valid_buys.sort(key=lambda it: it[0], reverse=True)
-            bid_px, bid_sz = valid_buys[0]
-        if valid_sells:
-            valid_sells.sort(key=lambda it: it[0])
-            ask_px, ask_sz = valid_sells[0]
+        agg_buys: dict[Decimal, Decimal] = {}
+        for b in raw_buys:
+            if not isinstance(b, Mapping):
+                continue
+            px = _conv(b.get("price"))
+            qty = to_decimal(b.get("quantity"), "0")
+            if px is not None and qty > Decimal("0"):
+                agg_buys[px] = agg_buys.get(px, Decimal("0")) + qty
+
+        agg_sells: dict[Decimal, Decimal] = {}
+        for s in raw_sells:
+            if not isinstance(s, Mapping):
+                continue
+            px = _conv(s.get("price"))
+            qty = to_decimal(s.get("quantity"), "0")
+            if px is not None and qty > Decimal("0"):
+                agg_sells[px] = agg_sells.get(px, Decimal("0")) + qty
+
+        if agg_buys:
+            bid_px = max(agg_buys)
+            bid_sz = agg_buys[bid_px]
+        if agg_sells:
+            ask_px = min(agg_sells)
+            ask_sz = agg_sells[ask_px]
 
         raw_ohlc = row.get("ohlc")
         ohlc: Mapping[str, Any] = raw_ohlc if isinstance(raw_ohlc, Mapping) else {}
