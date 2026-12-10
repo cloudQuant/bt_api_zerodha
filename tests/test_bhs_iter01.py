@@ -1170,3 +1170,36 @@ def test_bhs09_typed_ports_personal_plan_denial_strict_profile_and_lazy_package_
     )
     assert proc.returncode == 0
     assert set(bt_api_zerodha.__all__).issubset(set(dir(bt_api_zerodha)))
+
+
+# ── BHS-10: CI/Release Supply-Chain Workflow Hardening & Root MIT LICENSE ──
+def test_bhs10_ci_and_release_workflow_hardening_and_mit_license() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    rel_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    license_text = (repo_root / "LICENSE").read_text(encoding="utf-8")
+
+    # 1. CI workflow aligns with bt_api_base 1.x, src/ layout, strict mypy, and least privilege
+    assert "bt_api_base>=0.15,<1.0" not in ci_text
+    assert "bt_api_base>=1.0.0,<2.0.0" in ci_text
+    assert "ruff check bt_api_zerodha" not in ci_text
+    assert "ruff format --check src tests" in ci_text
+    assert "ruff check src tests" in ci_text
+    assert "mypy --config-file pyproject.toml src/bt_api_zerodha tests" in ci_text
+    assert "persist-credentials: false" in ci_text
+    assert "contents: read" in ci_text
+    assert '"3.12"' in ci_text and '"3.13"' in ci_text
+
+    # 2. Release workflow isolates build from write/OIDC jobs and drops static PyPI API password
+    assert "PYPI_API_TOKEN" not in rel_text
+    assert "persist-credentials: false" in rel_text
+    assert "twine check --strict dist/*" in rel_text
+    assert "actions/upload-artifact@v4" in rel_text
+    assert "actions/download-artifact@v4" in rel_text
+    assert "id-token: write" in rel_text
+
+    # 3. Root MIT LICENSE matches pyproject.toml
+    assert "MIT License" in license_text
+    assert "cloudQuant" in license_text
