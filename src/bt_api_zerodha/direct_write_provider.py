@@ -431,7 +431,10 @@ class ZerodhaDirectWriteProvider:
         account_id: str | None = None,
     ) -> str | None:
         with self._lock:
-            if identifier in self._last_order_by_id:
+            tracked = self._last_order_by_id.get(identifier)
+            if tracked is not None:
+                if account_id is not None and tracked.account_id != account_id:
+                    return None
                 return identifier
             if account_id is not None:
                 found = self._order_id_by_acct_coid.get((account_id, identifier))
@@ -451,18 +454,36 @@ class ZerodhaDirectWriteProvider:
         tag: str | None = None,
         account_id: str | None = None,
     ) -> str | None:
+        oid_key = str(venue_order_id or "").strip()
         with self._lock:
-            coid = self._coid_by_order_id.get(str(venue_order_id))
-            if coid is not None:
-                return coid
+            if oid_key:
+                tracked = self._last_order_by_id.get(oid_key)
+                if (
+                    tracked is not None
+                    and account_id is not None
+                    and tracked.account_id != account_id
+                ):
+                    return None
+                coid = self._coid_by_order_id.get(oid_key)
+                if coid is not None:
+                    return coid
             if tag and account_id:
                 oid_by_tag = self._order_id_by_tag.get((account_id, tag))
-                if oid_by_tag is not None:
+                if oid_by_tag is not None and (not oid_key or oid_by_tag == oid_key):
                     return self._coid_by_order_id.get(oid_by_tag)
             return tag
 
-    def lookup_strategy_id(self, venue_order_id: str) -> str | None:
+    def lookup_strategy_id(
+        self,
+        venue_order_id: str,
+        *,
+        account_id: str | None = None,
+    ) -> str | None:
         with self._lock:
+            if account_id is not None:
+                tracked = self._last_order_by_id.get(venue_order_id)
+                if tracked is not None and tracked.account_id != account_id:
+                    return None
             return self._strategy_by_order_id.get(venue_order_id)
 
     def lookup_tracked_order(
@@ -509,8 +530,22 @@ class ZerodhaDirectWriteProvider:
                     and self._order_id_by_tag.get(prev_tag_key) == oid_str
                 ):
                     self._order_id_by_tag.pop(prev_tag_key, None)
-                self._order_id_by_tag[tag_key] = oid_str
-                self._order_id_by_tag.move_to_end(tag_key)
+                existing_tag_oid = self._order_id_by_tag.get(tag_key)
+                existing_tag_coid = (
+                    self._coid_by_order_id.get(existing_tag_oid)
+                    if existing_tag_oid is not None
+                    else None
+                )
+                preserve_existing_hashed_owner = (
+                    existing_tag_oid is not None
+                    and existing_tag_oid != oid_str
+                    and existing_tag_coid is not None
+                    and existing_tag_coid != tag_str
+                    and coid_str == tag_str
+                )
+                if not preserve_existing_hashed_owner:
+                    self._order_id_by_tag[tag_key] = oid_str
+                    self._order_id_by_tag.move_to_end(tag_key)
                 self._tag_by_order_id[oid_str] = tag_key
                 self._tag_by_order_id.move_to_end(oid_str)
             self._coid_by_order_id[oid_str] = coid_str
@@ -1064,6 +1099,17 @@ class ZerodhaDirectWriteProvider:
         request: AmendOrderRequest,
     ) -> WriteOutcome:
         raw_oid = _clean_id(request.order_id)
+        if raw_oid is not None:
+            with self._lock:
+                raw_owner = self._last_order_by_id.get(raw_oid)
+            if raw_owner is not None and raw_owner.account_id != native_id.account_id:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_ACCOUNT_MISMATCH",
+                    f"Order {raw_oid!r} belongs to account {raw_owner.account_id!r}, "
+                    f"not {native_id.account_id!r}",
+                )
         target_oid = (
             self.lookup_venue_order_id(raw_oid, account_id=native_id.account_id) or raw_oid
             if raw_oid
@@ -1079,6 +1125,16 @@ class ZerodhaDirectWriteProvider:
                 native_id,
                 "OrderException",
                 "Kite Connect modify_order requires order_id (or tracked client_order_id)",
+            )
+        with self._lock:
+            tracked_owner = self._last_order_by_id.get(target_oid)
+        if tracked_owner is not None and tracked_owner.account_id != native_id.account_id:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ACCOUNT_MISMATCH",
+                f"Order {target_oid!r} belongs to account {tracked_owner.account_id!r}, "
+                f"not {native_id.account_id!r}",
             )
 
         try:
@@ -1285,12 +1341,12 @@ class ZerodhaDirectWriteProvider:
         coid_out = (
             request.client_order_id
             or (prior.client_order_id if prior is not None else None)
-            or self.lookup_client_order_id(target_oid)
+            or self.lookup_client_order_id(target_oid, account_id=native_id.account_id)
         )
         strat_out = (
             request.strategy_id
             or (prior.strategy_id if prior is not None else None)
-            or self.lookup_strategy_id(target_oid)
+            or self.lookup_strategy_id(target_oid, account_id=native_id.account_id)
         )
         snap = project_zerodha_order_snapshot(
             payload,
@@ -1333,6 +1389,17 @@ class ZerodhaDirectWriteProvider:
         request: CancelOrderRequest,
     ) -> WriteOutcome:
         raw_oid = _clean_id(request.order_id)
+        if raw_oid is not None:
+            with self._lock:
+                raw_owner = self._last_order_by_id.get(raw_oid)
+            if raw_owner is not None and raw_owner.account_id != native_id.account_id:
+                return self._reject(
+                    grant,
+                    native_id,
+                    "ORDER_ACCOUNT_MISMATCH",
+                    f"Order {raw_oid!r} belongs to account {raw_owner.account_id!r}, "
+                    f"not {native_id.account_id!r}",
+                )
         target_oid = (
             self.lookup_venue_order_id(raw_oid, account_id=native_id.account_id) or raw_oid
             if raw_oid
@@ -1348,6 +1415,16 @@ class ZerodhaDirectWriteProvider:
                 native_id,
                 "OrderException",
                 "Kite Connect cancel_order requires order_id (or tracked client_order_id)",
+            )
+        with self._lock:
+            tracked_owner = self._last_order_by_id.get(target_oid)
+        if tracked_owner is not None and tracked_owner.account_id != native_id.account_id:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_ACCOUNT_MISMATCH",
+                f"Order {target_oid!r} belongs to account {tracked_owner.account_id!r}, "
+                f"not {native_id.account_id!r}",
             )
 
         prior = self.lookup_tracked_order(
@@ -1409,12 +1486,12 @@ class ZerodhaDirectWriteProvider:
         coid_out = (
             request.client_order_id
             or (prior.client_order_id if prior is not None else None)
-            or self.lookup_client_order_id(target_oid)
+            or self.lookup_client_order_id(target_oid, account_id=native_id.account_id)
         )
         strat_out = (
             request.strategy_id
             or (prior.strategy_id if prior is not None else None)
-            or self.lookup_strategy_id(target_oid)
+            or self.lookup_strategy_id(target_oid, account_id=native_id.account_id)
         )
         sym_fb = prior.symbol if prior is not None else (request.symbol or "NSE:INFY")
         snap = project_zerodha_order_snapshot(

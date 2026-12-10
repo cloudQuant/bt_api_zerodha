@@ -95,13 +95,33 @@ def extract_zerodha_order_row(
         rows = [r for r in raw if isinstance(r, Mapping)]
     elif isinstance(raw, Mapping):
         if raw.get("type") == "order" and isinstance(raw.get("data"), Mapping):
-            return dict(raw["data"])
+            single = dict(raw["data"])
+            if (
+                target_order_id
+                and single.get("order_id")
+                and str(single.get("order_id")).strip() != target_order_id.strip()
+            ):
+                return {}
+            return single
         data_val = raw.get("data")
         if isinstance(data_val, list):
             rows = [r for r in data_val if isinstance(r, Mapping)]
         elif isinstance(data_val, Mapping):
-            return dict(data_val)
+            single = dict(data_val)
+            if (
+                target_order_id
+                and single.get("order_id")
+                and str(single.get("order_id")).strip() != target_order_id.strip()
+            ):
+                return {}
+            return single
         else:
+            if (
+                target_order_id
+                and raw.get("order_id")
+                and str(raw.get("order_id")).strip() != target_order_id.strip()
+            ):
+                return {}
             return raw
     else:
         return {}

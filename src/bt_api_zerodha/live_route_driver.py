@@ -87,6 +87,7 @@ from bt_api_zerodha.errors import (
 from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
 from bt_api_zerodha.instrument_rules import project_zerodha_instrument_rules
 from bt_api_zerodha.normalization import (
+    derive_zerodha_order_tag,
     is_fill_after_cursor,
     parse_zerodha_fills_cursor,
     parse_zerodha_timestamp_utc,
@@ -1050,7 +1051,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                 coid = self._direct_writer.lookup_client_order_id(
                     oid, tag=tag_str, account_id=account_id
                 )
-                strat = self._direct_writer.lookup_strategy_id(oid)
+                strat = self._direct_writer.lookup_strategy_id(oid, account_id=account_id)
                 snap = project_zerodha_order_snapshot(
                     row,
                     route=self.descriptor.route_key,
@@ -1138,7 +1139,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                     else OrderSide.BUY
                 )
                 coid = self._direct_writer.lookup_client_order_id(oid, account_id=account_id)
-                strat = self._direct_writer.lookup_strategy_id(oid)
+                strat = self._direct_writer.lookup_strategy_id(oid, account_id=account_id)
                 snap = FillSnapshot(
                     route=self.descriptor.route_key,
                     account_id=account_id,
@@ -1228,9 +1229,13 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                     }:
                         resp = None
                     else:
+
+                        def _rethrow_history_err(err: RequestFailedError = req_exc) -> Any:
+                            raise err
+
                         resp = self._call_remote_read(
                             "order_history_unavailable",
-                            lambda: self._feed.get_order_history(resolved_oid),
+                            _rethrow_history_err,
                         )
                 if resp is not None:
                     payload = self._unwrap_remote_payload(resp, reason="order_history_unavailable")
@@ -1241,7 +1246,9 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                         coid = coid_clean or self._direct_writer.lookup_client_order_id(
                             resolved_oid, account_id=account_id
                         )
-                        strat = self._direct_writer.lookup_strategy_id(resolved_oid)
+                        strat = self._direct_writer.lookup_strategy_id(
+                            resolved_oid, account_id=account_id
+                        )
                         snap = project_zerodha_order_snapshot(
                             matched_row,
                             route=self.descriptor.route_key,
@@ -1254,12 +1261,17 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                         )
                         return snap if snap.symbol == canon else None
 
-            # Fallback: scan `GET /orders` by `order_id` or `tag` (`client_order_id`)
+            # Fallback: scan `GET /orders` by `order_id`, exact `tag`, or hashed `ZK...` tag
+            derived_coid_tag: str | None = None
+            if coid_clean is not None:
+                with contextlib.suppress(ContractError):
+                    derived_coid_tag = derive_zerodha_order_tag(coid_clean) or None
+
             book_resp = self._call_remote_read("orders_unavailable", self._feed.get_orders)
             book_payload = self._unwrap_remote_payload(book_resp, reason="orders_unavailable")
             rows = book_payload.get("data")
             if isinstance(rows, list):
-                for row in rows:
+                for row in reversed(rows):
                     if not isinstance(row, Mapping):
                         continue
                     r_oid = str(row.get("order_id") or "").strip()
@@ -1267,8 +1279,27 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                     if not r_tag and isinstance(row.get("tags"), list) and row["tags"]:
                         r_tag = str(row["tags"][0] or "").strip()
                     oid_match = oid_clean is not None and oid_clean == r_oid
-                    tag_match = coid_clean is not None and r_tag == coid_clean
+                    tag_match = (
+                        coid_clean is not None
+                        and bool(r_tag)
+                        and (
+                            r_tag == coid_clean
+                            or (derived_coid_tag is not None and r_tag == derived_coid_tag)
+                        )
+                    )
                     if oid_match or tag_match:
+                        strat = (
+                            self._direct_writer.lookup_strategy_id(r_oid, account_id=account_id)
+                            if r_oid
+                            else None
+                        )
+                        eff_coid = coid_clean or (
+                            self._direct_writer.lookup_client_order_id(
+                                r_oid, tag=r_tag or None, account_id=account_id
+                            )
+                            if r_oid
+                            else (r_tag or None)
+                        )
                         snap = project_zerodha_order_snapshot(
                             row,
                             route=self.descriptor.route_key,
@@ -1276,9 +1307,18 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                             codec=self._codec,
                             symbol_fallback=canon,
                             fallback_order_id=r_oid,
-                            client_order_id=coid_clean or (r_tag or None),
+                            client_order_id=eff_coid,
+                            strategy_id=strat,
                         )
                         if snap.symbol == canon:
+                            if r_oid and eff_coid:
+                                self._direct_writer._record_tracked_order(
+                                    oid_str=r_oid,
+                                    coid_str=eff_coid,
+                                    tag_str=r_tag,
+                                    snap=snap,
+                                    strategy_id=strat,
+                                )
                             return snap
             return None
 

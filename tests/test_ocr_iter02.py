@@ -247,3 +247,188 @@ def test_ocr02_strict_trigger_price_tick_alignment_amend_bounds_and_ttl_invarian
         assert wire_requests[0].method == "POST"
     finally:
         feed.disconnect()
+
+
+# ── OCR-03: Shared-Tag client_order_id Isolation, Account Ownership & Long-Tag Reconcile ──
+def test_ocr03_shared_tag_coid_isolation_cross_account_ownership_and_long_tag_reconcile() -> None:
+    from dataclasses import dataclass, field
+    from decimal import Decimal
+
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        CancelOrderRequest,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.live_route_driver import ZerodhaLiveRouteDriver
+    from bt_api_zerodha.manifest import build_manifest
+    from bt_api_zerodha.normalization import derive_zerodha_order_tag
+    from tests.conftest import TEST_ACCESS_TOKEN, TEST_API_KEY, TEST_API_SECRET, TEST_USER_ID
+
+    @dataclass
+    class _Cfg:
+        account_id: str = "ACCT_A"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(default_factory=dict)
+
+    long_coid = "strategy-alpha-breakout-entry-order-0001"
+    hashed_tag = derive_zerodha_order_tag(long_coid)
+    assert len(hashed_tag) == 20 and hashed_tag.startswith("ZK")
+
+    wire_calls: list[tuple[str, str]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        wire_calls.append((req.method, req.url.path))
+        if req.method == "POST" and req.url.path == "/orders/regular":
+            return httpx.Response(
+                200, json={"status": "success", "data": {"order_id": "OID_OWNED_A"}}
+            )
+        if req.method == "GET" and req.url.path == "/orders":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": [
+                        {
+                            "order_id": "OID_OWNED_A",
+                            "exchange": "NSE",
+                            "tradingsymbol": "INFY",
+                            "transaction_type": "BUY",
+                            "order_type": "LIMIT",
+                            "status": "OPEN",
+                            "quantity": 10,
+                            "filled_quantity": 0,
+                            "price": 1540.0,
+                            "tag": "SHARED_GRP",
+                        },
+                        {
+                            "order_id": "OID_EXT_2",
+                            "exchange": "NSE",
+                            "tradingsymbol": "TCS",
+                            "transaction_type": "BUY",
+                            "order_type": "LIMIT",
+                            "status": "OPEN",
+                            "quantity": 5,
+                            "filled_quantity": 0,
+                            "price": 3890.0,
+                            "tag": "SHARED_GRP",
+                        },
+                        {
+                            "order_id": "OID_HASHED_99",
+                            "exchange": "NSE",
+                            "tradingsymbol": "INFY",
+                            "transaction_type": "SELL",
+                            "order_type": "LIMIT",
+                            "status": "OPEN",
+                            "quantity": 4,
+                            "filled_quantity": 0,
+                            "price": 1555.0,
+                            "tag": hashed_tag,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"status": "success", "data": {"order_id": "OID_OWNED_A"}})
+
+    manifest = build_manifest()
+    desc = manifest.routes["ZERODHA___STK"]
+    feed = ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=TEST_API_KEY,
+        api_secret=TEST_API_SECRET,
+        access_token=TEST_ACCESS_TOKEN,
+        user_id=TEST_USER_ID,
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_handler),
+    )
+
+    with ZerodhaLiveRouteDriver(
+        manifest=manifest,
+        descriptor=desc,
+        route_config=_Cfg(),
+        feed=feed,
+    ) as drv:
+        writer = drv._direct_writer
+
+        def _grant(acct: str, idx: int, coid: str | None = None) -> WriteAdmissionGrant:
+            nid = drv.reserve_native_identity(account_id=acct, client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=f"ocr03-{idx}",
+                route="ZERODHA___STK",
+                session_generation=drv.current_session_generation(),
+                native_identity=nid,
+            )
+
+        # 0. Cold crash-recovery: before fetch_open_orders, >20-char coid reconciles via ZK hash
+        reconciled_cold = drv.get_order("ACCT_A", "NSE:INFY", client_order_id=long_coid)
+        assert reconciled_cold is not None
+        assert reconciled_cold.order_id == "OID_HASHED_99"
+        assert reconciled_cold.client_order_id == long_coid
+        assert writer.lookup_venue_order_id(long_coid, account_id="ACCT_A") == "OID_HASHED_99"
+
+        # 1. ACCT_A places OID_OWNED_A with long client_order_id + explicit shared tag 'SHARED_GRP'
+        p_out = drv.send_single_write(
+            _grant("ACCT_A", 1, "MY_LONG_COID_ACCT_A_001"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1540.00"),
+                client_order_id="MY_LONG_COID_ACCT_A_001",
+                strategy_id="STRAT_ALPHA",
+                venue_extensions={"tag": "SHARED_GRP"},
+            ),
+        )
+        assert p_out.status == WriteStatus.SENT
+
+        # 2. fetch_open_orders with OID_EXT_2 sharing 'SHARED_GRP' preserves ACCT_A's coid!
+        open_orders = drv.fetch_open_orders("ACCT_A")
+        by_oid = {o.order_id: o for o in open_orders}
+        assert by_oid["OID_OWNED_A"].client_order_id == "MY_LONG_COID_ACCT_A_001"
+        assert by_oid["OID_EXT_2"].client_order_id == "SHARED_GRP"
+        assert (
+            writer.lookup_venue_order_id("MY_LONG_COID_ACCT_A_001", account_id="ACCT_A")
+            == "OID_OWNED_A"
+        )
+
+        # 3. Cross-account ACCT_B amend/cancel on OID_OWNED_A rejects with 0 wire calls
+        before_wire = len(wire_calls)
+        am_cross_acct = drv.send_single_write(
+            _grant("ACCT_B", 2),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:INFY",
+                order_id="OID_OWNED_A",
+                new_price=Decimal("1541.00"),
+            ),
+        )
+        assert am_cross_acct.status == WriteStatus.DEFINITE_REJECT
+        assert am_cross_acct.error_code == "ORDER_ACCOUNT_MISMATCH"
+
+        can_cross_acct = drv.send_single_write(
+            _grant("ACCT_B", 3),
+            "cancel_order",
+            CancelOrderRequest(symbol="NSE:INFY", order_id="OID_OWNED_A"),
+        )
+        assert can_cross_acct.status == WriteStatus.DEFINITE_REJECT
+        assert can_cross_acct.error_code == "ORDER_ACCOUNT_MISMATCH"
+        assert len(wire_calls) == before_wire
+        assert writer.lookup_venue_order_id("OID_OWNED_A", account_id="ACCT_B") is None
+        assert writer.lookup_client_order_id("OID_OWNED_A", account_id="ACCT_B") is None
+        assert writer.lookup_strategy_id("OID_OWNED_A", account_id="ACCT_B") is None
+
+        # 4. get_order reconciles >20-char client_order_id against Kite's hashed ZK... tag!
+        reconciled = drv.get_order("ACCT_A", "NSE:INFY", client_order_id=long_coid)
+        assert reconciled is not None
+        assert reconciled.order_id == "OID_HASHED_99"
+        assert reconciled.client_order_id == long_coid
+        assert writer.lookup_venue_order_id(long_coid, account_id="ACCT_A") == "OID_HASHED_99"
