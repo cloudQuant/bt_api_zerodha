@@ -333,3 +333,90 @@ def test_bhs02_direct_write_provider_pre_dispatch_order_invariants_and_strict_au
         assert parsed_form["autoslice"] == ["false"]
     finally:
         feed.disconnect()
+
+
+# ── BHS-03: Error Context Redaction, 5xx Ambiguity Precedence & raw_decode ──
+def test_bhs03_recursive_error_redaction_and_5xx_ambiguity_precedence() -> None:
+    import json
+
+    from bt_api_base.error import ErrorCategory, UnifiedErrorCode
+    from bt_api_base.exceptions import RequestFailedError
+
+    from bt_api_zerodha.errors import (
+        ZerodhaErrorTranslator,
+        classify_zerodha_error,
+        extract_zerodha_error_from_exception,
+        redact_zerodha_structure,
+    )
+
+    key_id, sec_id, acc_id = _ephemeral_creds()
+    raw_err = {
+        "status": "error",
+        "error_type": "TokenException",
+        "message": f"Invalid access_token={acc_id} for api_key={key_id}",
+        "access_token": acc_id,
+        "nested": {"api_secret": sec_id, "items": [{"checksum": sec_id}]},
+    }
+    scrubbed_map = redact_zerodha_structure(raw_err)
+    assert scrubbed_map["access_token"] == "***REDACTED***"
+    assert scrubbed_map["nested"]["api_secret"] == "***REDACTED***"
+    assert scrubbed_map["nested"]["items"][0]["checksum"] == "***REDACTED***"
+
+    unified = ZerodhaErrorTranslator.translate(raw_err)
+    assert unified is not None
+    assert acc_id not in unified.message
+    assert key_id not in unified.message
+    assert acc_id not in (unified.original_error or "")
+    dumped_ctx = json.dumps(unified.context)
+    assert acc_id not in dumped_ctx
+    assert sec_id not in dumped_ctx
+    assert key_id not in dumped_ctx
+    assert "***" in dumped_ctx
+
+    # HTTP 502 mentioning access_token upstream MUST remain SYSTEM / EXECUTION_UNKNOWN
+    gw_502 = {
+        "status": "error",
+        "message": "Upstream access_token validation gateway timed out",
+        "http_status": 502,
+    }
+    u_502 = ZerodhaErrorTranslator.translate(gw_502)
+    assert u_502 is not None
+    assert u_502.code == UnifiedErrorCode.EXCHANGE_MAINTENANCE
+    assert u_502.category == ErrorCategory.SYSTEM
+
+    c_502 = classify_zerodha_error(gw_502)
+    assert c_502 is not None
+    assert c_502.execution_unknown is True
+    assert c_502.definite_reject is False
+    assert c_502.is_auth_error is False
+    assert c_502.is_permission_error is False
+
+    # InputException batch limit must map to INVALID_PARAMETER, not INVALID_SYMBOL
+    batch_err = {
+        "status": "error",
+        "error_type": "InputException",
+        "message": "Maximum 500 instruments allowed in a single quote request.",
+    }
+    u_batch = ZerodhaErrorTranslator.translate(batch_err)
+    assert u_batch is not None
+    assert u_batch.code == UnifiedErrorCode.INVALID_PARAMETER
+
+    sym_err = {
+        "status": "error",
+        "error_type": "InputException",
+        "message": "Invalid tradingsymbol BOGUS123",
+    }
+    u_sym = ZerodhaErrorTranslator.translate(sym_err)
+    assert u_sym is not None
+    assert u_sym.code == UnifiedErrorCode.INVALID_SYMBOL
+
+    # Trailing suffix after JSON object + `(HTTP 502)` in message text must parse via raw_decode
+    trailing_exc = RequestFailedError(
+        'Kite failure (HTTP 502): {"status":"error","message":"Upstream gateway reset"} '
+        "[post-wire diagnostic]"
+    )
+    extracted = extract_zerodha_error_from_exception(trailing_exc)
+    assert extracted is not None
+    assert extracted.execution_unknown is True
+    assert extracted.definite_reject is False
+    assert extracted.is_auth_error is False

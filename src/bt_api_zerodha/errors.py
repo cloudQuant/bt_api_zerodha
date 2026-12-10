@@ -53,14 +53,51 @@ __all__ = [
     "extract_zerodha_error_from_exception",
     "is_zerodha_payload_success",
     "redact_zerodha_sensitive_data",
+    "redact_zerodha_structure",
 ]
 
+_SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "api_secret",
+        "apisecret",
+        "access_token",
+        "accesstoken",
+        "request_token",
+        "requesttoken",
+        "refresh_token",
+        "refreshtoken",
+        "public_token",
+        "publictoken",
+        "enctoken",
+        "checksum",
+        "authorization",
+        "password",
+        "secret",
+        "token",
+    }
+)
+
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)(authorization[\"'\s:=]+token\s+)([^\s\"',}&]+)"),
+    re.compile(r"(?i)(authorization[\"'\s:=]+(?:token|bearer)\s+)([^\s\"',}&]+)"),
+    re.compile(r"(?i)(\btoken\s+[A-Za-z0-9_-]{4,64}:)([^\s\"',}&]+)"),
     re.compile(
-        r"(?i)(api_key|api_secret|access_token|request_token|refresh_token|public_token|checksum)"
+        r"(?i)(api_key|api_secret|access_token|request_token|refresh_token|"
+        r"public_token|enctoken|checksum|password|secret)"
         r"([\"'\s:=]+)([^\s\"',}&]+)"
     ),
+)
+
+_HTTP_STATUS_TEXT_RE = re.compile(r"\bHTTP[\s_:/=-]*([1-5]\d{2})\b", re.IGNORECASE)
+
+_INVALID_SYMBOL_PHRASES: tuple[str, ...] = (
+    "invalid tradingsymbol",
+    "unknown tradingsymbol",
+    "invalid instrument",
+    "unknown instrument",
+    "invalid symbol",
+    "unknown symbol",
 )
 
 KITE_ERROR_TYPE_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
@@ -139,6 +176,38 @@ def redact_zerodha_sensitive_data(text: str, binding: CredentialBinding | None =
     return scrubbed
 
 
+def redact_zerodha_structure(value: Any, binding: CredentialBinding | None = None) -> Any:
+    """Recursively scrub sensitive keys and secret patterns in nested dicts/lists/strings."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            norm_key = key_str.strip().lower().replace("-", "_")
+            if norm_key in _SENSITIVE_DICT_KEYS:
+                out[key_str] = "***REDACTED***"
+            else:
+                out[key_str] = redact_zerodha_structure(v, binding)
+        return out
+    if isinstance(value, list):
+        return [redact_zerodha_structure(item, binding) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_zerodha_structure(item, binding) for item in value)
+    if isinstance(value, str):
+        return redact_zerodha_sensitive_data(value, binding)
+    return value
+
+
+def _coerce_http_status(raw_status: Any) -> int | None:
+    if raw_status is None or isinstance(raw_status, bool):
+        return None
+    if isinstance(raw_status, int):
+        return raw_status
+    text = str(raw_status).strip()
+    if text.isdigit():
+        return int(text)
+    return None
+
+
 def _extract_error_type(payload: Mapping[str, Any]) -> str:
     return str(
         payload.get("error_type") or payload.get("errorType") or payload.get("code") or ""
@@ -201,10 +270,12 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
             return None
 
         err_type = _extract_error_type(raw_error)
-        msg = _extract_error_message(raw_error)
-        msg_lower = msg.lower()
+        raw_msg = _extract_error_message(raw_error)
+        msg_lower = raw_msg.lower()
         msg_plain = msg_lower.replace("`", "")
-        http_status = raw_error.get("http_status")
+        safe_msg = redact_zerodha_sensitive_data(raw_msg)
+        safe_raw = redact_zerodha_structure(dict(raw_error))
+        http_status = _coerce_http_status(raw_error.get("http_status"))
 
         if err_type == "TokenException" and (
             "invalid api_key" in msg_plain or "invalid checksum" in msg_plain
@@ -214,9 +285,9 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
                 code=code,
                 category=ErrorCategory.AUTH,
                 venue=venue,
-                message=msg or "Invalid Kite api_key or checksum",
-                original_error=f"{err_type}: {msg}",
-                context={"raw_response": dict(raw_error)},
+                message=safe_msg or "Invalid Kite api_key or checksum",
+                original_error=f"{err_type}: {safe_msg}",
+                context={"raw_response": safe_raw},
             )
 
         if err_type == "OrderException":
@@ -232,13 +303,13 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
                 code=code,
                 category=cls._get_category(code),
                 venue=venue,
-                message=msg or "Kite Connect order error",
-                original_error=f"{err_type}: {msg}",
-                context={"raw_response": dict(raw_error)},
+                message=safe_msg or "Kite Connect order error",
+                original_error=f"{err_type}: {safe_msg}",
+                context={"raw_response": safe_raw},
             )
 
         if err_type == "InputException":
-            if "invalid tradingsymbol" in msg_plain or "instrument" in msg_plain:
+            if any(phrase in msg_plain for phrase in _INVALID_SYMBOL_PHRASES):
                 code = UnifiedErrorCode.INVALID_SYMBOL
             elif "order_id" in msg_plain and "not found" in msg_plain:
                 code = UnifiedErrorCode.ORDER_NOT_FOUND
@@ -248,12 +319,12 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
                 code=code,
                 category=cls._get_category(code),
                 venue=venue,
-                message=msg or "Kite Connect input validation error",
-                original_error=f"{err_type}: {msg}",
-                context={"raw_response": dict(raw_error)},
+                message=safe_msg or "Kite Connect input validation error",
+                original_error=f"{err_type}: {safe_msg}",
+                context={"raw_response": safe_raw},
             )
 
-        if err_type in cls.ERROR_MAP:
+        if err_type and err_type in cls.ERROR_MAP:
             mapped_code, default_msg = cls.ERROR_MAP[err_type]
             if mapped_code is None:
                 return None
@@ -261,22 +332,33 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
                 code=mapped_code,
                 category=cls._get_category(mapped_code),
                 venue=venue,
-                message=msg or default_msg,
-                original_error=f"{err_type}: {msg or default_msg}",
-                context={"raw_response": dict(raw_error)},
+                message=safe_msg or default_msg,
+                original_error=f"{err_type}: {safe_msg or default_msg}",
+                context={"raw_response": safe_raw},
             )
 
-        if (
-            isinstance(http_status, int) and http_status == 429
-        ) or "too many requests" in msg_plain:
+        # CRITICAL: HTTP 5xx / 408 upstream gateway errors MUST take precedence over
+        # generic substring heuristics ("access_token" / "api_key") so ambiguous post-wire
+        # failures never downgrade into definite auth rejects!
+        if http_status is not None and (http_status >= 500 or http_status == 408):
+            if http_status in {502, 503, 504}:
+                inferred = UnifiedErrorCode.EXCHANGE_MAINTENANCE
+                default_5xx = "Upstream Kite Connect gateway unavailable"
+            elif http_status in cls.HTTP_STATUS_MAP:
+                inferred, default_5xx = cls.HTTP_STATUS_MAP[http_status]
+            else:
+                inferred = UnifiedErrorCode.INTERNAL_ERROR
+                default_5xx = "Kite Connect server error"
+            safe_msg = safe_msg or default_5xx
+        elif (http_status == 429) or "too many requests" in msg_plain:
             inferred = UnifiedErrorCode.RATE_LIMIT_EXCEEDED
         elif "insufficient permission" in msg_plain or "static ip" in msg_plain:
             inferred = UnifiedErrorCode.PERMISSION_DENIED
         elif "access_token" in msg_plain or "api_key" in msg_plain:
             inferred = UnifiedErrorCode.INVALID_API_KEY
-        elif isinstance(http_status, int) and http_status in cls.HTTP_STATUS_MAP:
+        elif http_status is not None and http_status in cls.HTTP_STATUS_MAP:
             inferred, default_http_msg = cls.HTTP_STATUS_MAP[http_status]
-            msg = msg or default_http_msg
+            safe_msg = safe_msg or default_http_msg
         else:
             inferred = UnifiedErrorCode.API_ERROR
 
@@ -284,9 +366,9 @@ class ZerodhaErrorTranslator(DeclarativeErrorTranslator):
             code=inferred,
             category=cls._get_category(inferred),
             venue=venue,
-            message=msg or "Zerodha Kite Connect API error",
-            original_error=f"{err_type or 'KITE_ERR'}: {msg}",
-            context={"raw_response": dict(raw_error)},
+            message=safe_msg or "Zerodha Kite Connect API error",
+            original_error=f"{err_type or 'KITE_ERR'}: {safe_msg}",
+            context={"raw_response": safe_raw},
         )
 
 
@@ -299,17 +381,24 @@ def classify_zerodha_error(
     """Classify a failed Kite Connect payload into `definite_reject` vs `execution_unknown`."""
     if not isinstance(payload, Mapping) or is_zerodha_payload_success(payload):
         return None
+    eff_status = (
+        _coerce_http_status(http_status)
+        if http_status is not None
+        else _coerce_http_status(payload.get("http_status"))
+    )
     enriched = dict(payload)
-    if http_status is not None and "http_status" not in enriched:
-        enriched["http_status"] = http_status
+    if eff_status is not None:
+        enriched["http_status"] = eff_status
     translated = ZerodhaErrorTranslator.translate(enriched, "ZERODHA")
     if translated is None:
         return None
     err_type = _extract_error_type(payload) or translated.code.name
-    is_5xx = http_status is not None and (int(http_status) >= 500 or int(http_status) == 408)
+    is_5xx = eff_status is not None and (eff_status >= 500 or eff_status == 408)
     is_ambiguous = (err_type in AMBIGUOUS_KITE_ERROR_TYPES) or is_5xx
-    is_auth = (err_type in AUTH_KITE_ERROR_TYPES) or translated.category == ErrorCategory.AUTH
-    is_perm = (
+    is_auth = (not is_ambiguous) and (
+        (err_type in AUTH_KITE_ERROR_TYPES) or translated.category == ErrorCategory.AUTH
+    )
+    is_perm = (not is_ambiguous) and (
         err_type == "PermissionException" or translated.code == UnifiedErrorCode.PERMISSION_DENIED
     )
     safe_msg = redact_zerodha_sensitive_data(translated.message, binding)
@@ -331,21 +420,33 @@ def extract_zerodha_error_from_exception(
 ) -> ZerodhaClassifiedError | None:
     """Extract Kite JSON `{"status": "error", "error_type": ...}` from `RequestFailedError`."""
     raw_text = str(exc).strip()
-    sc = getattr(exc, "status_code", None)
-    idx = raw_text.find("{")
-    if idx >= 0:
+    sc = _coerce_http_status(getattr(exc, "status_code", None))
+    if sc is None:
+        match = _HTTP_STATUS_TEXT_RE.search(raw_text)
+        if match is not None:
+            sc = int(match.group(1))
+
+    decoder = json.JSONDecoder()
+    search_pos = 0
+    while True:
+        idx = raw_text.find("{", search_pos)
+        if idx < 0:
+            break
         try:
-            parsed = json.loads(raw_text[idx:])
+            parsed, _end = decoder.raw_decode(raw_text[idx:])
         except Exception:
-            parsed = None
+            search_pos = idx + 1
+            continue
         if isinstance(parsed, Mapping):
             classified = classify_zerodha_error(
                 parsed,
-                http_status=int(sc) if isinstance(sc, int) else None,
+                http_status=sc,
                 binding=binding,
             )
             if classified is not None:
                 return classified
+        break
+
     if sc == 429 or "too many requests" in raw_text.lower():
         return ZerodhaClassifiedError(
             error_type="TooManyRequests",
@@ -353,6 +454,20 @@ def extract_zerodha_error_from_exception(
             unified_code=UnifiedErrorCode.RATE_LIMIT_EXCEEDED,
             definite_reject=True,
             execution_unknown=False,
+            is_auth_error=False,
+            is_permission_error=False,
+        )
+    if sc is not None and (sc >= 500 or sc == 408):
+        return ZerodhaClassifiedError(
+            error_type=f"HTTP_{sc}",
+            message=redact_zerodha_sensitive_data(raw_text, binding),
+            unified_code=(
+                UnifiedErrorCode.EXCHANGE_MAINTENANCE
+                if sc in {502, 503, 504}
+                else UnifiedErrorCode.INTERNAL_ERROR
+            ),
+            definite_reject=False,
+            execution_unknown=True,
             is_auth_error=False,
             is_permission_error=False,
         )
