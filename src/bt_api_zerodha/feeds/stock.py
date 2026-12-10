@@ -1,0 +1,1190 @@
+"""Official Kite Connect v3 stock/derivatives/commodities REST feed (`ZerodhaRequestDataStock`).
+
+Implements 100% real HTTP REST calls against official Kite Connect v3 endpoints with ZERO hardcoded
+quotes, ZERO fake `filled` orders, ZERO constant bars, and ZERO empty `[]` position stubs:
+- User & Margins: `GET /user/profile`, `GET /user/margins`, `GET /user/margins/{segment}`
+- Market Quotes (Paid Connect plan): `GET /quote`, `GET /quote/ohlc`, `GET /quote/ltp`
+- Instruments Master CSV: `GET /instruments`, `GET /instruments/{exchange}`
+- Historical Candles (Paid Connect): `GET /instruments/historical/{instrument_token}/{interval}`
+- Orders & Trades: `POST /orders/{variety}`, `PUT /orders/{variety}/{order_id}`,
+  `DELETE /orders/{variety}/{order_id}`, `GET /orders`, `GET /orders/{order_id}`,
+  `GET /trades`, `GET /orders/{order_id}/trades`
+- Portfolio: `GET /portfolio/positions`, `GET /portfolio/holdings`,
+  `GET /portfolio/holdings/auctions`, `PUT /portfolio/positions`
+- GTT Triggers: `POST/GET /gtt/triggers`, `GET/PUT/DELETE /gtt/triggers/{trigger_id}`
+- Margin & Charges Calculators: `POST /margins/orders`, `POST /margins/basket`, `/charges/orders`
+- Read-only Mutual Funds: `GET /mf/orders`, `GET /mf/orders/{order_id}`, `GET /mf/sips`,
+  `GET /mf/holdings`, `GET /mf/instruments`
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from bt_api_base.containers.requestdatas.request_data import RequestData
+from bt_api_base.contracts.errors import CapabilityNotSupportedError, ContractError
+
+from bt_api_zerodha.containers import (
+    ZerodhaAccountData,
+    ZerodhaBalanceData,
+    ZerodhaBarData,
+    ZerodhaOrderBookData,
+    ZerodhaOrderData,
+    ZerodhaPositionData,
+    ZerodhaTickerData,
+    ZerodhaTradeData,
+    extract_zerodha_candle_rows,
+)
+from bt_api_zerodha.errors import is_zerodha_payload_success
+from bt_api_zerodha.feeds.request_base import ZerodhaRequestData
+from bt_api_zerodha.normalization import (
+    derive_zerodha_order_tag,
+    format_kite_ist_datetime,
+    resolve_kite_candle_interval,
+    to_decimal,
+)
+from bt_api_zerodha.symbol_codec import normalize_zerodha_exchange, parse_zerodha_symbol
+
+VALID_KITE_ORDER_VARIETIES: frozenset[str] = frozenset(
+    {
+        "regular",
+        "amo",
+        "co",
+        "iceberg",
+        "auction",
+    }
+)
+VALID_KITE_PRODUCTS: frozenset[str] = frozenset({"CNC", "NRML", "MIS", "MTF", "CO"})
+VALID_KITE_ORDER_TYPES: frozenset[str] = frozenset({"MARKET", "LIMIT", "SL", "SL-M"})
+VALID_KITE_VALIDITIES: frozenset[str] = frozenset({"DAY", "IOC", "TTL"})
+
+__all__ = [
+    "VALID_KITE_ORDER_TYPES",
+    "VALID_KITE_ORDER_VARIETIES",
+    "VALID_KITE_PRODUCTS",
+    "VALID_KITE_VALIDITIES",
+    "ZerodhaRequestDataStock",
+]
+
+
+def _normalize_variety(raw_variety: str | None) -> str:
+    variety = str(raw_variety or "regular").strip().lower()
+    if variety == "bo":
+        raise CapabilityNotSupportedError(
+            "[ZERODHA___STK] Bracket Order (variety='bo') was discontinued by Zerodha on "
+            "Kite Connect v3; use GTT two-leg OCO triggers (/gtt/triggers) or valid varieties "
+            f"{sorted(VALID_KITE_ORDER_VARIETIES)}"
+        )
+    if variety not in VALID_KITE_ORDER_VARIETIES:
+        raise ContractError(
+            f"[ZERODHA] Unsupported Kite order variety {raw_variety!r}; "
+            f"expected one of {sorted(VALID_KITE_ORDER_VARIETIES)}"
+        )
+    return variety
+
+
+class ZerodhaRequestDataStock(ZerodhaRequestData):
+    """Real Zerodha Kite Connect v3 REST feed for `ZERODHA___STK`."""
+
+    def __init__(self, data_queue: Any = None, **kwargs: Any) -> None:
+        normalized = dict(kwargs)
+        normalized.setdefault("asset_type", "STK")
+        super().__init__(data_queue, **normalized)
+
+    def _canonical_symbol(self, symbol: str) -> str:
+        exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
+        return f"{exch}:{tsym}"
+
+    def _resolve_instrument_token(self, symbol_or_token: str | int) -> tuple[str, int]:
+        """Resolve `<EXCHANGE>:<TRADINGSYMBOL>` or numeric `instrument_token` for Historical API."""
+        if isinstance(symbol_or_token, int) and not isinstance(symbol_or_token, bool):
+            if symbol_or_token <= 0:
+                raise ContractError(
+                    f"[ZERODHA] instrument_token must be > 0, got {symbol_or_token}"
+                )
+            sym = self._token_registry.get_symbol(symbol_or_token) or str(symbol_or_token)
+            return sym, symbol_or_token
+
+        raw = str(symbol_or_token or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            tok_int = int(raw)
+            sym = self._token_registry.get_symbol(tok_int) or raw
+            return sym, tok_int
+
+        canon = self._canonical_symbol(raw)
+        cached_tok = self._token_registry.get_token(canon)
+        if cached_tok is not None:
+            return canon, cached_tok
+
+        ltp_resp = self.get_quote([canon], mode="ltp")
+        ltp_raw = ltp_resp.get_input_data()
+        if isinstance(ltp_raw, Mapping) and is_zerodha_payload_success(ltp_raw):
+            data = ltp_raw.get("data")
+            if isinstance(data, Mapping) and isinstance(data.get(canon), Mapping):
+                tok_val = data[canon].get("instrument_token")
+                tok_dec = to_decimal(tok_val, "0")
+                if tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
+                    resolved_tok = int(tok_dec)
+                    self._token_registry.register(canon, resolved_tok)
+                    return canon, resolved_tok
+
+        raise ContractError(
+            f"[ZERODHA] Unknown instrument_token for {canon!r}; load /instruments CSV first "
+            "or register the token via register_instrument_token()"
+        )
+
+    # ------------------------------------------------------------------
+    # 1. Funds, Margins & Account (`GET /user/margins*`)
+    # ------------------------------------------------------------------
+    def get_margins(self, segment: str | None = None) -> RequestData:
+        """Call `GET /user/margins` or `GET /user/margins/{segment}` (`equity` | `commodity`)."""
+        if segment is not None and str(segment).strip():
+            seg = str(segment).strip().lower()
+            if seg not in {"equity", "commodity"}:
+                raise ContractError(
+                    f"[ZERODHA] Unsupported margin segment {segment!r}; "
+                    "expected 'equity' or 'commodity'"
+                )
+            return self.request(
+                "user_margins_segment",
+                path_params={"segment": seg},
+                operation_kind="read",
+            )
+        return self.request("user_margins", operation_kind="read")
+
+    def get_balance(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> RequestData:
+        segment = kwargs.get("segment")
+        acct_id = str(kwargs.get("account_id") or self.user_id or "")
+
+        def _norm(raw: Any, extra: dict[str, Any]) -> tuple[list[ZerodhaBalanceData], bool]:
+            items = [
+                ZerodhaBalanceData(
+                    raw,
+                    symbol_name=str(symbol or "INR"),
+                    asset_type=self.asset_type,
+                    has_been_json_encoded=True,
+                    account_id=acct_id or extra.get("account_id"),
+                    segment=str(segment) if segment else None,
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
+        if segment:
+            seg = str(segment).strip().lower()
+            if seg not in {"equity", "commodity"}:
+                raise ContractError(f"[ZERODHA] Invalid margin segment {segment!r}")
+            return self.request(
+                "user_margins_segment",
+                path_params={"segment": seg},
+                extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+                operation_kind="read",
+                normalize_func=_norm,
+            )
+        return self.request(
+            "user_margins",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    async def async_get_balance(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        acct_id = str(kwargs.get("account_id") or self.user_id or "")
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBalanceData], bool]:
+            items = [
+                ZerodhaBalanceData(
+                    raw,
+                    symbol_name=str(symbol or "INR"),
+                    asset_type=self.asset_type,
+                    has_been_json_encoded=True,
+                    account_id=acct_id,
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
+        return await self.async_request(
+            "user_margins",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_account(self, symbol: Any = None, extra_data: Any = None, **kwargs: Any) -> RequestData:
+        acct_id = str(kwargs.get("account_id") or self.user_id or "")
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
+            items = [
+                ZerodhaAccountData(
+                    raw,
+                    symbol_name=str(symbol or "INR"),
+                    asset_type=self.asset_type,
+                    has_been_json_encoded=True,
+                    account_id=acct_id,
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
+        return self.request(
+            "user_margins",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    async def async_get_account(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        acct_id = str(kwargs.get("account_id") or self.user_id or "")
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaAccountData], bool]:
+            items = [
+                ZerodhaAccountData(
+                    raw,
+                    symbol_name=str(symbol or "INR"),
+                    asset_type=self.asset_type,
+                    has_been_json_encoded=True,
+                    account_id=acct_id,
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
+        return await self.async_request(
+            "user_margins",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Market Quotes & Instruments (`GET /quote*`, `GET /instruments*`)
+    # ------------------------------------------------------------------
+    def get_quote(
+        self,
+        symbols: str | Sequence[str],
+        *,
+        mode: str = "full",
+    ) -> RequestData:
+        """Call `GET /quote` (`full`, <=500), `/quote/ohlc` (<=1000), or `/quote/ltp` (<=1000)."""
+        raw_list = [symbols] if isinstance(symbols, str) else list(symbols)
+        if not raw_list:
+            raise ContractError("[ZERODHA] get_quote requires at least one symbol")
+        canon_list = [self._canonical_symbol(s) for s in raw_list]
+
+        norm_mode = str(mode or "full").strip().lower()
+        if norm_mode == "full":
+            if len(canon_list) > 500:
+                raise ContractError("[ZERODHA] GET /quote accepts at most 500 instruments per call")
+            key = "market_quote"
+        elif norm_mode == "ohlc":
+            if len(canon_list) > 1000:
+                raise ContractError(
+                    "[ZERODHA] GET /quote/ohlc accepts at most 1000 instruments per call"
+                )
+            key = "market_quote_ohlc"
+        elif norm_mode == "ltp":
+            if len(canon_list) > 1000:
+                raise ContractError(
+                    "[ZERODHA] GET /quote/ltp accepts at most 1000 instruments per call"
+                )
+            key = "market_quote_ltp"
+        else:
+            raise ContractError(
+                f"[ZERODHA] Unsupported quote mode {mode!r}; expected 'full', 'ohlc', or 'ltp'"
+            )
+
+        resp = self.request(
+            key,
+            params=[("i", sym) for sym in canon_list],
+            operation_kind="read",
+        )
+        raw = resp.get_input_data()
+        if isinstance(raw, Mapping) and isinstance(raw.get("data"), Mapping):
+            for sym_key, quote_obj in raw["data"].items():
+                if isinstance(quote_obj, Mapping):
+                    tok_dec = to_decimal(quote_obj.get("instrument_token"), "0")
+                    if tok_dec > Decimal("0") and tok_dec == tok_dec.to_integral_value():
+                        self._token_registry.register(str(sym_key), int(tok_dec))
+        return resp
+
+    def get_tick(self, symbol: Any, extra_data: Any = None, **kwargs: Any) -> RequestData:
+        canon = self._canonical_symbol(str(symbol))
+        mode = str(kwargs.get("mode") or "full").strip().lower()
+        endpoint_key = (
+            "market_quote_ltp"
+            if mode == "ltp"
+            else ("market_quote_ohlc" if mode == "ohlc" else "market_quote")
+        )
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaTickerData], bool]:
+            items = [ZerodhaTickerData(raw, canon, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return self.request(
+            endpoint_key,
+            params=[("i", canon)],
+            extra_data={"symbol_name": canon, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    async def async_get_tick(
+        self, symbol: Any, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del kwargs
+        canon = self._canonical_symbol(str(symbol))
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaTickerData], bool]:
+            items = [ZerodhaTickerData(raw, canon, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return await self.async_request(
+            "market_quote",
+            params=[("i", canon)],
+            extra_data={"symbol_name": canon, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_depth(
+        self, symbol: Any, count: int = 5, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del count, kwargs
+        canon = self._canonical_symbol(str(symbol))
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderBookData], bool]:
+            items = [ZerodhaOrderBookData(raw, canon, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return self.request(
+            "market_quote",
+            params=[("i", canon)],
+            extra_data={"symbol_name": canon, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    async def async_get_depth(
+        self, symbol: Any, count: int = 5, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del count, kwargs
+        canon = self._canonical_symbol(str(symbol))
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderBookData], bool]:
+            items = [ZerodhaOrderBookData(raw, canon, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return await self.async_request(
+            "market_quote",
+            params=[("i", canon)],
+            extra_data={"symbol_name": canon, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_instruments(self, exchange: str | None = None) -> list[dict[str, str]]:
+        """Download and parse `GET /instruments` or `GET /instruments/{exchange}` CSV dump."""
+        if exchange is not None and str(exchange).strip():
+            norm_exch = normalize_zerodha_exchange(exchange)
+            return self.fetch_csv_endpoint(f"/instruments/{norm_exch}")
+        return self.fetch_csv_endpoint("/instruments")
+
+    def get_exchange_info(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del symbol
+        exch = kwargs.get("exchange")
+        rows = self.get_instruments(str(exch) if exch else None)
+        merged_extra: dict[str, Any] = {
+            "exchange_name": self.exchange_name,
+            "asset_type": self.asset_type,
+            "environment": self._environment,
+            "request_type": "get_exchange_info",
+            **(dict(extra_data) if isinstance(extra_data, Mapping) else {}),
+        }
+        return RequestData({"status": "success", "data": rows}, merged_extra)
+
+    # ------------------------------------------------------------------
+    # 3. Historical Candle Data (`GET /instruments/historical/:token/:interval`)
+    # ------------------------------------------------------------------
+    def get_historical_candles(
+        self,
+        symbol_or_token: str | int,
+        timeframe: str,
+        *,
+        from_dt: datetime | str | None = None,
+        to_dt: datetime | str | None = None,
+        count: int = 100,
+        continuous: bool = False,
+        oi: bool = False,
+        extra_data: Mapping[str, Any] | None = None,
+    ) -> RequestData:
+        """Call `GET /instruments/historical/{instrument_token}/{interval}`."""
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ContractError(f"[ZERODHA] count must be a positive integer, got {count!r}")
+        kite_interval, bar_sec, max_days = resolve_kite_candle_interval(timeframe)
+        canon_sym, tok_int = self._resolve_instrument_token(symbol_or_token)
+
+        now_utc = datetime.now(UTC)
+        if to_dt is None:
+            to_str = format_kite_ist_datetime(now_utc)
+            end_utc = now_utc
+        elif isinstance(to_dt, datetime):
+            to_str = format_kite_ist_datetime(to_dt)
+            end_utc = to_dt if to_dt.tzinfo else to_dt.replace(tzinfo=UTC)
+        else:
+            to_str = str(to_dt).strip()
+            end_utc = now_utc
+
+        if from_dt is None:
+            est_days = max(3, int((count * bar_sec) / 21600) + 4)
+            bounded_days = min(est_days, max_days)
+            from_str = format_kite_ist_datetime(end_utc - timedelta(days=bounded_days))
+        elif isinstance(from_dt, datetime):
+            from_str = format_kite_ist_datetime(from_dt)
+        else:
+            from_str = str(from_dt).strip()
+
+        query_params: dict[str, Any] = {
+            "from": from_str,
+            "to": to_str,
+            "continuous": 1 if continuous else 0,
+            "oi": 1 if oi else 0,
+        }
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBarData], bool]:
+            rows = extract_zerodha_candle_rows(raw)
+            items = [ZerodhaBarData(r, canon_sym, self.asset_type, True).init_data() for r in rows]
+            return items, is_zerodha_payload_success(raw)
+
+        return self.request(
+            "historical_candles",
+            path_params={"instrument_token": str(tok_int), "interval": kite_interval},
+            params=query_params,
+            extra_data={"symbol_name": canon_sym, **(dict(extra_data) if extra_data else {})},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_kline(
+        self,
+        symbol: Any,
+        period: str,
+        count: int = 100,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        return self.get_historical_candles(
+            symbol,
+            period,
+            from_dt=kwargs.get("from_dt"),
+            to_dt=kwargs.get("to_dt"),
+            count=count,
+            continuous=bool(kwargs.get("continuous", False)),
+            oi=bool(kwargs.get("oi", False)),
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+        )
+
+    async def async_get_kline(
+        self,
+        symbol: Any,
+        period: str,
+        count: int = 100,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        kite_interval, bar_sec, max_days = resolve_kite_candle_interval(period)
+        canon_sym, tok_int = self._resolve_instrument_token(symbol)
+        now_utc = datetime.now(UTC)
+        est_days = min(max(3, int((count * bar_sec) / 21600) + 4), max_days)
+        default_from = format_kite_ist_datetime(now_utc - timedelta(days=est_days))
+        query_params = {
+            "from": str(kwargs.get("from_dt") or default_from),
+            "to": str(kwargs.get("to_dt") or format_kite_ist_datetime(now_utc)),
+            "continuous": 1 if kwargs.get("continuous") else 0,
+            "oi": 1 if kwargs.get("oi") else 0,
+        }
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaBarData], bool]:
+            rows = extract_zerodha_candle_rows(raw)
+            items = [ZerodhaBarData(r, canon_sym, self.asset_type, True).init_data() for r in rows]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return await self.async_request(
+            "historical_candles",
+            path_params={"instrument_token": str(tok_int), "interval": kite_interval},
+            params=query_params,
+            extra_data={"symbol_name": canon_sym, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Orders & Trades (`POST/PUT/DELETE /orders/:variety*`, `GET /orders*`, `GET /trades`)
+    # ------------------------------------------------------------------
+    def place_order(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        quantity: int,
+        order_type: str = "LIMIT",
+        product: str = "MIS",
+        variety: str = "regular",
+        price: Decimal | None = None,
+        trigger_price: Decimal | None = None,
+        validity: str = "DAY",
+        validity_ttl: int | None = None,
+        disclosed_quantity: int | None = None,
+        tag: str | None = None,
+        market_protection: int | None = None,
+        autoslice: bool | None = None,
+        iceberg_legs: int | None = None,
+        iceberg_quantity: int | None = None,
+        auction_number: str | None = None,
+        client_order_id: str | None = None,
+    ) -> RequestData:
+        """Call `POST /orders/{variety}` (form-encoded; returns `order_id` -> `SUBMITTED`)."""
+        norm_variety = _normalize_variety(variety)
+        exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
+        canon = f"{exch}:{tsym}"
+
+        tx_type = str(side or "").strip().upper()
+        if tx_type not in {"BUY", "SELL"}:
+            raise ContractError(f"[ZERODHA] transaction_type must be 'BUY' or 'SELL', got {side!r}")
+
+        norm_otype = str(order_type or "").strip().upper()
+        if norm_otype not in VALID_KITE_ORDER_TYPES:
+            raise ContractError(
+                f"[ZERODHA] Invalid Kite order_type {order_type!r}; "
+                f"expected one of {sorted(VALID_KITE_ORDER_TYPES)}"
+            )
+
+        norm_prod = str(product or "").strip().upper()
+        if norm_prod not in VALID_KITE_PRODUCTS:
+            raise ContractError(
+                f"[ZERODHA] Invalid Kite product {product!r}; "
+                f"expected one of {sorted(VALID_KITE_PRODUCTS)}"
+            )
+
+        norm_val = str(validity or "DAY").strip().upper()
+        if norm_val not in VALID_KITE_VALIDITIES:
+            raise ContractError(
+                f"[ZERODHA] Invalid Kite validity {validity!r}; "
+                f"expected one of {sorted(VALID_KITE_VALIDITIES)}"
+            )
+        if norm_val == "TTL" and (validity_ttl is None or int(validity_ttl) <= 0):
+            raise ContractError("[ZERODHA] validity='TTL' requires positive integer validity_ttl")
+
+        if isinstance(quantity, bool) or int(quantity) <= 0:
+            raise ContractError(f"[ZERODHA] quantity must be a positive integer, got {quantity!r}")
+
+        form_body: dict[str, Any] = {
+            "exchange": exch,
+            "tradingsymbol": tsym,
+            "transaction_type": tx_type,
+            "quantity": int(quantity),
+            "product": norm_prod,
+            "order_type": norm_otype,
+            "validity": norm_val,
+        }
+        if price is not None and price > Decimal("0"):
+            form_body["price"] = price
+        if trigger_price is not None and trigger_price > Decimal("0"):
+            form_body["trigger_price"] = trigger_price
+        if validity_ttl is not None and int(validity_ttl) > 0:
+            form_body["validity_ttl"] = int(validity_ttl)
+        if disclosed_quantity is not None and int(disclosed_quantity) > 0:
+            form_body["disclosed_quantity"] = int(disclosed_quantity)
+        if tag:
+            form_body["tag"] = derive_zerodha_order_tag(None, explicit_tag=tag)
+        if market_protection is not None:
+            mp = int(market_protection)
+            if mp != -1 and not (0 < mp <= 100):
+                raise ContractError(
+                    "[ZERODHA] market_protection must be -1 (auto) or 1..100 (custom %)"
+                )
+            form_body["market_protection"] = mp
+        if autoslice is not None:
+            form_body["autoslice"] = "true" if autoslice else "false"
+        if iceberg_legs is not None:
+            form_body["iceberg_legs"] = int(iceberg_legs)
+        if iceberg_quantity is not None:
+            form_body["iceberg_quantity"] = int(iceberg_quantity)
+        if auction_number:
+            form_body["auction_number"] = str(auction_number).strip()
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
+            items = [ZerodhaOrderData(raw, canon, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        return self.request(
+            "place_order",
+            path_params={"variety": norm_variety},
+            body=form_body,
+            extra_data={"symbol_name": canon},
+            operation_kind="write",
+            client_order_id=client_order_id or tag,
+            normalize_func=_norm,
+        )
+
+    def make_order(
+        self,
+        symbol: Any,
+        volume: Any,
+        price: Any = None,
+        order_type: str = "limit",
+        offset: str = "open",
+        post_only: bool = False,
+        client_order_id: str | None = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del offset
+        if post_only:
+            raise CapabilityNotSupportedError(
+                "[ZERODHA___STK] Zerodha Kite Connect v3 does not support post_only orders"
+            )
+        raw_ot = str(order_type or "limit").strip().lower()
+        side = str(kwargs.get("side") or ("sell" if raw_ot.startswith("sell") else "buy")).upper()
+        if ("market" in raw_ot and "stop" in raw_ot) or raw_ot == "sl-m":
+            kite_ot = "SL-M"
+        elif "stop" in raw_ot or raw_ot == "sl":
+            kite_ot = "SL"
+        elif "market" in raw_ot:
+            kite_ot = "MARKET"
+        else:
+            kite_ot = "LIMIT"
+        px_dec = to_decimal(price, "0") if price is not None else None
+        trig_dec = (
+            to_decimal(kwargs["trigger_price"], "0")
+            if kwargs.get("trigger_price") is not None
+            else None
+        )
+        tag_str = derive_zerodha_order_tag(
+            client_order_id,
+            explicit_tag=str(kwargs["tag"]) if kwargs.get("tag") is not None else None,
+        )
+        del extra_data
+        return self.place_order(
+            symbol=str(symbol),
+            side=side,
+            quantity=int(to_decimal(volume, "0")),
+            order_type=kite_ot,
+            product=str(kwargs.get("product") or "MIS"),
+            variety=str(kwargs.get("variety") or "regular"),
+            price=px_dec,
+            trigger_price=trig_dec,
+            validity=str(kwargs.get("validity") or "DAY"),
+            tag=tag_str or None,
+            market_protection=kwargs.get("market_protection"),
+            autoslice=kwargs.get("autoslice"),
+            client_order_id=client_order_id,
+        )
+
+    def modify_order(
+        self,
+        *,
+        order_id: str,
+        variety: str = "regular",
+        quantity: int | None = None,
+        price: Decimal | None = None,
+        order_type: str | None = None,
+        trigger_price: Decimal | None = None,
+        validity: str | None = None,
+        validity_ttl: int | None = None,
+        disclosed_quantity: int | None = None,
+        parent_order_id: str | None = None,
+        symbol: str | None = None,
+    ) -> RequestData:
+        """Call official `PUT /orders/{variety}/{order_id}` (atomic order amendment)."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[ZERODHA] order_id must not be empty for modify_order")
+        norm_variety = _normalize_variety(variety)
+
+        form_body: dict[str, Any] = {}
+        if quantity is not None:
+            if isinstance(quantity, bool) or int(quantity) <= 0:
+                raise ContractError(f"[ZERODHA] Modified quantity must be > 0, got {quantity!r}")
+            form_body["quantity"] = int(quantity)
+        if price is not None and price > Decimal("0"):
+            form_body["price"] = price
+        if order_type is not None and str(order_type).strip():
+            norm_ot = str(order_type).strip().upper()
+            if norm_ot not in VALID_KITE_ORDER_TYPES:
+                raise ContractError(f"[ZERODHA] Invalid Kite order_type {order_type!r}")
+            form_body["order_type"] = norm_ot
+        if trigger_price is not None and trigger_price > Decimal("0"):
+            form_body["trigger_price"] = trigger_price
+        if validity is not None and str(validity).strip():
+            norm_val = str(validity).strip().upper()
+            if norm_val not in VALID_KITE_VALIDITIES:
+                raise ContractError(f"[ZERODHA] Invalid Kite validity {validity!r}")
+            form_body["validity"] = norm_val
+        if validity_ttl is not None and int(validity_ttl) > 0:
+            form_body["validity_ttl"] = int(validity_ttl)
+        if disclosed_quantity is not None and int(disclosed_quantity) >= 0:
+            form_body["disclosed_quantity"] = int(disclosed_quantity)
+        if parent_order_id is not None and str(parent_order_id).strip():
+            form_body["parent_order_id"] = str(parent_order_id).strip()
+        if not form_body:
+            raise ContractError("[ZERODHA] modify_order requires at least one modified parameter")
+
+        sym_label = self._canonical_symbol(symbol) if symbol else ""
+        return self.request(
+            "modify_order",
+            path_params={"variety": norm_variety, "order_id": oid},
+            body=form_body,
+            extra_data={"symbol_name": sym_label},
+            operation_kind="write",
+        )
+
+    def cancel_order(
+        self,
+        symbol: Any,
+        order_id: Any,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        """Call official `DELETE /orders/{variety}/{order_id}`."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[ZERODHA] order_id must not be empty for cancel_order")
+        norm_variety = _normalize_variety(str(kwargs.get("variety") or "regular"))
+        parent_oid = kwargs.get("parent_order_id")
+        query = {"parent_order_id": str(parent_oid).strip()} if parent_oid else None
+        sym_label = self._canonical_symbol(str(symbol)) if symbol else ""
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
+            items = [ZerodhaOrderData(raw, sym_label, self.asset_type, True).init_data()]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return self.request(
+            "cancel_order",
+            path_params={"variety": norm_variety, "order_id": oid},
+            params=query,
+            extra_data={"symbol_name": sym_label, **extra_map},
+            operation_kind="write",
+            normalize_func=_norm,
+        )
+
+    def get_orders(self) -> RequestData:
+        """Call official `GET /orders` (returns all open and executed orders for the day)."""
+        return self.request("get_orders", operation_kind="read")
+
+    async def async_get_orders(self) -> RequestData:
+        return await self.async_request("get_orders", operation_kind="read")
+
+    def get_open_orders(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del kwargs
+        sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
+            rows = raw.get("data") if isinstance(raw, Mapping) else raw
+            if not isinstance(rows, list):
+                return [], is_zerodha_payload_success(raw)
+            out: list[ZerodhaOrderData] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                st = str(r.get("status") or "").strip().upper()
+                if st in {"COMPLETE", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED"}:
+                    continue
+                exch = str(r.get("exchange") or "").strip().upper()
+                tsym = str(r.get("tradingsymbol") or "").strip().upper()
+                r_sym = f"{exch}:{tsym}" if exch and tsym else ""
+                if sym_filter and r_sym != sym_filter:
+                    continue
+                out.append(ZerodhaOrderData(r, r_sym, self.asset_type, True).init_data())
+            return out, is_zerodha_payload_success(raw)
+
+        return self.request(
+            "get_orders",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_order_history(self, order_id: str) -> RequestData:
+        """Call official `GET /orders/{order_id}` (returns chronological order state array)."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[ZERODHA] order_id must not be empty for get_order_history")
+        return self.request(
+            "get_order_history",
+            path_params={"order_id": oid},
+            operation_kind="read",
+        )
+
+    def query_order(
+        self, symbol: Any, order_id: Any, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del kwargs
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[ZERODHA] order_id must not be empty for query_order")
+        sym_label = self._canonical_symbol(str(symbol)) if symbol else ""
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaOrderData], bool]:
+            items = [
+                ZerodhaOrderData(
+                    raw, sym_label, self.asset_type, True, target_order_id=oid
+                ).init_data()
+            ]
+            return items, is_zerodha_payload_success(raw)
+
+        extra_map = dict(extra_data) if isinstance(extra_data, Mapping) else {}
+        return self.request(
+            "get_order_history",
+            path_params={"order_id": oid},
+            extra_data={"symbol_name": sym_label, **extra_map},
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_trades(self) -> RequestData:
+        """Call official `GET /trades` (all executed fills for the day)."""
+        return self.request("get_trades", operation_kind="read")
+
+    async def async_get_trades(self) -> RequestData:
+        return await self.async_request("get_trades", operation_kind="read")
+
+    def get_order_trades(self, order_id: str) -> RequestData:
+        """Call official `GET /orders/{order_id}/trades`."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ContractError("[ZERODHA] order_id must not be empty for get_order_trades")
+        return self.request(
+            "get_order_trades",
+            path_params={"order_id": oid},
+            operation_kind="read",
+        )
+
+    def get_deals(
+        self,
+        symbol: Any = None,
+        count: int = 100,
+        start_time: Any = None,
+        end_time: Any = None,
+        extra_data: Any = None,
+        **kwargs: Any,
+    ) -> RequestData:
+        del count, start_time, end_time
+        sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
+        oid_filter = str(kwargs["order_id"]).strip() if kwargs.get("order_id") else None
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaTradeData], bool]:
+            rows = raw.get("data") if isinstance(raw, Mapping) else raw
+            if not isinstance(rows, list):
+                return [], is_zerodha_payload_success(raw)
+            out: list[ZerodhaTradeData] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                exch = str(r.get("exchange") or "").strip().upper()
+                tsym = str(r.get("tradingsymbol") or "").strip().upper()
+                r_sym = f"{exch}:{tsym}" if exch and tsym else ""
+                if sym_filter and r_sym != sym_filter:
+                    continue
+                out.append(ZerodhaTradeData(r, r_sym, self.asset_type, True).init_data())
+            return out, is_zerodha_payload_success(raw)
+
+        if oid_filter:
+            return self.request(
+                "get_order_trades",
+                path_params={"order_id": oid_filter},
+                extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+                operation_kind="read",
+                normalize_func=_norm,
+            )
+        return self.request(
+            "get_trades",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    # ------------------------------------------------------------------
+    # 5. Portfolio, Positions & Holdings (`GET/PUT /portfolio/*`)
+    # ------------------------------------------------------------------
+    def get_positions(self) -> RequestData:
+        """Call official `GET /portfolio/positions` (`data.net` & `data.day`)."""
+        return self.request("portfolio_positions", operation_kind="read")
+
+    def get_position(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        bucket = str(kwargs.get("bucket") or "net").strip().lower()
+        sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaPositionData], bool]:
+            data = raw.get("data") if isinstance(raw, Mapping) else raw
+            rows = data.get(bucket) if isinstance(data, Mapping) else data
+            if not isinstance(rows, list):
+                return [], is_zerodha_payload_success(raw)
+            out: list[ZerodhaPositionData] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                exch = str(r.get("exchange") or "").strip().upper()
+                tsym = str(r.get("tradingsymbol") or "").strip().upper()
+                r_sym = f"{exch}:{tsym}" if exch and tsym else ""
+                if sym_filter and r_sym != sym_filter:
+                    continue
+                out.append(ZerodhaPositionData(r, r_sym, self.asset_type, True).init_data())
+            return out, is_zerodha_payload_success(raw)
+
+        return self.request(
+            "portfolio_positions",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    async def async_get_position(
+        self, symbol: Any = None, extra_data: Any = None, **kwargs: Any
+    ) -> RequestData:
+        del kwargs
+        sym_filter = self._canonical_symbol(str(symbol)) if symbol else None
+
+        def _norm(raw: Any, _extra: dict[str, Any]) -> tuple[list[ZerodhaPositionData], bool]:
+            data = raw.get("data") if isinstance(raw, Mapping) else raw
+            rows = data.get("net") if isinstance(data, Mapping) else data
+            if not isinstance(rows, list):
+                return [], is_zerodha_payload_success(raw)
+            out: list[ZerodhaPositionData] = []
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                exch = str(r.get("exchange") or "").strip().upper()
+                tsym = str(r.get("tradingsymbol") or "").strip().upper()
+                r_sym = f"{exch}:{tsym}" if exch and tsym else ""
+                if sym_filter and r_sym != sym_filter:
+                    continue
+                out.append(ZerodhaPositionData(r, r_sym, self.asset_type, True).init_data())
+            return out, is_zerodha_payload_success(raw)
+
+        return await self.async_request(
+            "portfolio_positions",
+            extra_data=extra_data if isinstance(extra_data, Mapping) else None,
+            operation_kind="read",
+            normalize_func=_norm,
+        )
+
+    def get_holdings(self) -> RequestData:
+        """Call official `GET /portfolio/holdings` (Demat equity holdings)."""
+        return self.request("portfolio_holdings", operation_kind="read")
+
+    def get_holdings_auctions(self) -> RequestData:
+        """Call official `GET /portfolio/holdings/auctions`."""
+        return self.request("portfolio_holdings_auctions", operation_kind="read")
+
+    def convert_position(
+        self,
+        *,
+        symbol: str,
+        transaction_type: str,
+        position_type: str,
+        quantity: int,
+        old_product: str,
+        new_product: str,
+    ) -> RequestData:
+        """Call official `PUT /portfolio/positions` (convert `NRML` <-> `MIS` / `CNC`)."""
+        exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
+        tx = str(transaction_type).strip().upper()
+        if tx not in {"BUY", "SELL"}:
+            raise ContractError(f"[ZERODHA] transaction_type must be BUY or SELL, got {tx!r}")
+        ptype = str(position_type).strip().lower()
+        if ptype not in {"day", "overnight"}:
+            raise ContractError(
+                f"[ZERODHA] position_type must be 'day' or 'overnight', got {ptype!r}"
+            )
+        if int(quantity) <= 0:
+            raise ContractError(f"[ZERODHA] quantity must be > 0, got {quantity!r}")
+        return self.request(
+            "convert_position",
+            body={
+                "exchange": exch,
+                "tradingsymbol": tsym,
+                "transaction_type": tx,
+                "position_type": ptype,
+                "quantity": int(quantity),
+                "old_product": str(old_product).strip().upper(),
+                "new_product": str(new_product).strip().upper(),
+            },
+            operation_kind="write",
+        )
+
+    # ------------------------------------------------------------------
+    # 6. GTT Triggers (`POST/GET/PUT/DELETE /gtt/triggers*`)
+    # ------------------------------------------------------------------
+    def place_gtt(
+        self,
+        *,
+        trigger_type: str,
+        symbol: str,
+        trigger_values: Sequence[Decimal | float | int | str],
+        last_price: Decimal | float | int | str,
+        orders: Sequence[Mapping[str, Any]],
+    ) -> RequestData:
+        """Call official `POST /gtt/triggers` (`single` or `two-leg` OCO)."""
+        gtype = str(trigger_type).strip().lower()
+        if gtype not in {"single", "two-leg"}:
+            raise ContractError(
+                f"[ZERODHA] GTT trigger_type must be 'single' or 'two-leg', got {trigger_type!r}"
+            )
+        exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
+        condition = {
+            "exchange": exch,
+            "tradingsymbol": tsym,
+            "trigger_values": [float(to_decimal(v, "0")) for v in trigger_values],
+            "last_price": float(to_decimal(last_price, "0")),
+        }
+        return self.request(
+            "gtt_place",
+            body={
+                "type": gtype,
+                "condition": json.dumps(condition, separators=(",", ":")),
+                "orders": json.dumps([dict(o) for o in orders], separators=(",", ":")),
+            },
+            operation_kind="write",
+        )
+
+    def get_gtts(self) -> RequestData:
+        return self.request("gtt_list", operation_kind="read")
+
+    def get_gtt(self, trigger_id: int | str) -> RequestData:
+        return self.request(
+            "gtt_info",
+            path_params={"trigger_id": str(trigger_id).strip()},
+            operation_kind="read",
+        )
+
+    def modify_gtt(
+        self,
+        *,
+        trigger_id: int | str,
+        trigger_type: str,
+        symbol: str,
+        trigger_values: Sequence[Decimal | float | int | str],
+        last_price: Decimal | float | int | str,
+        orders: Sequence[Mapping[str, Any]],
+    ) -> RequestData:
+        gtype = str(trigger_type).strip().lower()
+        if gtype not in {"single", "two-leg"}:
+            raise ContractError(f"[ZERODHA] Invalid GTT trigger_type {trigger_type!r}")
+        exch, tsym = parse_zerodha_symbol(symbol, token_registry=self._token_registry)
+        condition = {
+            "exchange": exch,
+            "tradingsymbol": tsym,
+            "trigger_values": [float(to_decimal(v, "0")) for v in trigger_values],
+            "last_price": float(to_decimal(last_price, "0")),
+        }
+        return self.request(
+            "gtt_modify",
+            path_params={"trigger_id": str(trigger_id).strip()},
+            body={
+                "type": gtype,
+                "condition": json.dumps(condition, separators=(",", ":")),
+                "orders": json.dumps([dict(o) for o in orders], separators=(",", ":")),
+            },
+            operation_kind="write",
+        )
+
+    def delete_gtt(self, trigger_id: int | str) -> RequestData:
+        return self.request(
+            "gtt_delete",
+            path_params={"trigger_id": str(trigger_id).strip()},
+            operation_kind="write",
+        )
+
+    # ------------------------------------------------------------------
+    # 7. Margin & Charges Calculators (`POST /margins/*`, `POST /charges/orders` — JSON!)
+    # ------------------------------------------------------------------
+    def calculate_order_margins(
+        self,
+        orders: Sequence[Mapping[str, Any]],
+        *,
+        mode: str | None = None,
+    ) -> RequestData:
+        """Call official `POST /margins/orders` (`application/json` read calculation)."""
+        params = {"mode": mode} if mode else None
+        return self.request(
+            "order_margins",
+            params=params,
+            body=json.dumps([dict(o) for o in orders], separators=(",", ":")),
+            operation_kind="read",
+        )
+
+    def calculate_basket_margins(
+        self,
+        orders: Sequence[Mapping[str, Any]],
+        *,
+        consider_positions: bool = True,
+        mode: str | None = None,
+    ) -> RequestData:
+        """Call official `POST /margins/basket` (`application/json` read calculation)."""
+        params: dict[str, Any] = {"consider_positions": "true" if consider_positions else "false"}
+        if mode:
+            params["mode"] = mode
+        return self.request(
+            "basket_margins",
+            params=params,
+            body=json.dumps([dict(o) for o in orders], separators=(",", ":")),
+            operation_kind="read",
+        )
+
+    def calculate_order_charges(
+        self,
+        orders: Sequence[Mapping[str, Any]],
+    ) -> RequestData:
+        """Call official `POST /charges/orders` (`application/json` virtual contract note)."""
+        return self.request(
+            "order_charges",
+            body=json.dumps([dict(o) for o in orders], separators=(",", ":")),
+            operation_kind="read",
+        )
+
+    # ------------------------------------------------------------------
+    # 8. Mutual Funds Read Endpoints (`GET /mf/*`; write unavailable via bank mandate)
+    # ------------------------------------------------------------------
+    def get_mf_orders(self) -> RequestData:
+        return self.request("mf_orders", operation_kind="read")
+
+    def get_mf_order(self, order_id: str) -> RequestData:
+        return self.request(
+            "mf_order_info",
+            path_params={"order_id": str(order_id).strip()},
+            operation_kind="read",
+        )
+
+    def get_mf_sips(self) -> RequestData:
+        return self.request("mf_sips", operation_kind="read")
+
+    def get_mf_holdings(self) -> RequestData:
+        return self.request("mf_holdings", operation_kind="read")
+
+    def get_mf_instruments(self) -> list[dict[str, str]]:
+        return self.fetch_csv_endpoint("/mf/instruments")
+
+    def place_mf_order(self, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise CapabilityNotSupportedError(
+            "[ZERODHA___STK] Official Kite Connect v3 Mutual Funds documentation states: "
+            "'Order placement can't be done, as order placement needs payment from the user's "
+            "bank account.'"
+        )
