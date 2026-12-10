@@ -1063,3 +1063,110 @@ def test_bhs08_direct_writer_tag_eviction_bound_duplicate_coid_symbol_mismatch_a
                     price=Decimal("1500.00"),
                 ),
             )
+
+
+# ── BHS-09: Typed Ports Personal-Plan Latching, Strict Profile Checks & PEP 562 Lazy Init ──
+def test_bhs09_typed_ports_personal_plan_denial_strict_profile_and_lazy_package_init() -> None:
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import httpx
+    from bt_api_base.rate_limiter import RateLimiter
+
+    import bt_api_zerodha
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.typed_ports import (
+        create_zerodha_account_session_port,
+        create_zerodha_identity_assurance_port,
+        create_zerodha_market_session_port,
+    )
+
+    key_id, sec_id, acc_id = _ephemeral_creds()
+    profile_payload: dict[str, object] = {
+        "status": "success",
+        "data": {"user_id": "AB1234", "broker": "OTHER_BROKER"},
+    }
+    quote_allowed = False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/user/profile":
+            return httpx.Response(200, json=profile_payload)
+        if req.url.path == "/quote/ltp":
+            if not quote_allowed:
+                return httpx.Response(
+                    403,
+                    json={
+                        "status": "error",
+                        "error_type": "PermissionException",
+                        "message": "Insufficient permission for Personal plan",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"status": "success", "data": {"NSE:INFY": {"last_price": 1548.5}}},
+            )
+        return httpx.Response(200, json={"status": "success", "data": {}})
+
+    with ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=key_id,
+        api_secret=sec_id,
+        access_token=acc_id,
+        user_id="AB1234",
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        acct_port = create_zerodha_account_session_port(feed)
+        id_port = create_zerodha_identity_assurance_port(
+            feed, account_id="AB1234", expected_user_id="AB1234"
+        )
+        mkt_port = create_zerodha_market_session_port(feed)
+
+        # Wrong broker ('OTHER_BROKER') or missing broker MUST fail closed!
+        assert acct_port.verify_once() is False
+        assert id_port.verify_account_identity("AB1234", "paper") is False
+
+        profile_payload = {"status": "success", "data": {"user_id": "AB1234"}}
+        assert acct_port.verify_once() is False
+        assert id_port.verify_account_identity("AB1234", "paper") is False
+
+        profile_payload = {
+            "status": "success",
+            "data": {"user_id": "AB1234", "broker": "ZERODHA"},
+        }
+        assert acct_port.verify_once() is True
+        assert id_port.verify_account_identity("AB1234", "paper") is True
+
+        # Personal plan PermissionException latches is_market_ready() -> False
+        assert mkt_port.verify_paid_market_data_access() is False
+        assert mkt_port.is_market_ready() is False
+
+        # Re-probing when paid plan is enabled restores readiness
+        quote_allowed = True
+        assert mkt_port.verify_paid_market_data_access() is True
+        assert mkt_port.is_market_ready() is True
+
+    # Verify PEP 562 lazy import: fresh interpreter importing bt_api_zerodha does NOT load feeds!
+    repo_root = Path(__file__).resolve().parent.parent
+    sub_env = dict(os.environ)
+    sub_env["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + sub_env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, bt_api_zerodha; "
+                "assert 'bt_api_zerodha.feeds.stock' not in sys.modules; "
+                "assert 'bt_api_zerodha.live_route_driver' not in sys.modules; "
+                "assert callable(bt_api_zerodha.build_manifest)"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=sub_env,
+    )
+    assert proc.returncode == 0
+    assert set(bt_api_zerodha.__all__).issubset(set(dir(bt_api_zerodha)))

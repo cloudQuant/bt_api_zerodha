@@ -7,8 +7,8 @@ Implements all 6 neutral L0 provider ports from `bt_api_base.contracts.ports`:
    supports `POST /session/refresh_token` when approved-platform `refresh_token` is available,
    and enforces `06:00 IST` daily regulatory flush)
 4. `ZerodhaMarketSessionAdapter` (`MarketSessionProviderPort` — verifies Paid Connect market-data
-   readiness via stream health or `GET /quote/ltp`, returning `False` on Personal Free plan
-   `PermissionException`)
+   readiness via stream health or `GET /quote/ltp`, latching `is_market_ready() == False` when
+   Personal Free plan `PermissionException` is observed)
 5. `ZerodhaExecutionIdentityAssuranceAdapter` (`ExecutionIdentityAssurancePort` — verifies remote
    `user_id` & `broker == "ZERODHA"` from `GET /user/profile` and `live`/`paper` environment,
    failing closed on unavailable `sandbox`/`testnet`/`uat`)
@@ -51,6 +51,20 @@ __all__ = [
 ]
 
 
+def _is_valid_zerodha_profile_data(raw: Any) -> tuple[bool, str]:
+    """Verify `GET /user/profile` envelope carries non-empty `user_id` and `broker == 'ZERODHA'`."""
+    if not isinstance(raw, Mapping) or not is_zerodha_payload_success(raw):
+        return False, ""
+    data = raw.get("data")
+    if not isinstance(data, Mapping):
+        return False, ""
+    remote_uid = str(data.get("user_id") or "").strip().upper()
+    broker = str(data.get("broker") or "").strip().upper()
+    if not remote_uid or broker != "ZERODHA":
+        return False, ""
+    return True, remote_uid
+
+
 class ZerodhaAccountSessionAdapter(AccountSessionPort):
     """Account session port verified via `GET /user/profile`."""
 
@@ -91,9 +105,7 @@ class ZerodhaAccountSessionAdapter(AccountSessionPort):
         try:
             resp = self._feed.get_profile()
             raw = resp.get_input_data()
-            ok = is_zerodha_payload_success(raw) and isinstance(
-                raw.get("data") if isinstance(raw, Mapping) else None, Mapping
-            )
+            ok, _uid = _is_valid_zerodha_profile_data(raw)
             self._verified_ok = ok
             return ok
         except Exception:
@@ -119,20 +131,35 @@ class ZerodhaMarketSessionAdapter(MarketSessionProviderPort):
         self._feed = feed
         self._stream = stream
         self._probe_symbol = probe_symbol
+        self._paid_access_denied = False
+        self._denied_for_token: str | None = None
 
     def verify_paid_market_data_access(self) -> bool:
-        """Probe `GET /quote/ltp`; returns False if Personal plan returns `PermissionException`."""
+        """Probe `GET /quote/ltp`; latches denial when Personal plan returns PermissionException."""
         if self._feed.is_closed or not self._feed.has_credentials():
             return False
+        cur_tok = self._feed.access_token
         try:
             resp = self._feed.get_quote([self._probe_symbol], mode="ltp")
-            return is_zerodha_payload_success(resp.get_input_data())
+            ok = is_zerodha_payload_success(resp.get_input_data())
         except Exception:
-            return False
+            ok = False
+        if ok:
+            self._paid_access_denied = False
+            self._denied_for_token = None
+            return True
+        self._paid_access_denied = True
+        self._denied_for_token = cur_tok
+        return False
 
     def is_market_ready(self) -> bool:
         if self._feed.is_closed:
             return False
+        if self._paid_access_denied:
+            if self._feed.access_token == self._denied_for_token:
+                return False
+            self._paid_access_denied = False
+            self._denied_for_token = None
         if self._stream is not None and self._stream.is_healthy:
             return True
         return self._feed.is_connected() and self._feed.has_credentials()
@@ -174,15 +201,8 @@ class ZerodhaExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             return False
         try:
             resp = self._feed.get_profile()
-            raw = resp.get_input_data()
-            if not is_zerodha_payload_success(raw) or not isinstance(raw, Mapping):
-                return False
-            data = raw.get("data")
-            if not isinstance(data, Mapping):
-                return False
-            remote_uid = str(data.get("user_id") or "").strip().upper()
-            broker = str(data.get("broker") or "").strip().upper()
-            if not remote_uid or (broker and broker != "ZERODHA"):
+            ok, remote_uid = _is_valid_zerodha_profile_data(resp.get_input_data())
+            if not ok:
                 return False
             return self._expected_user_id is None or remote_uid == self._expected_user_id
         except Exception:
