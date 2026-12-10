@@ -5,13 +5,10 @@ IMPORTANT EVIDENCE BOUNDARY:
 - Zerodha Kite Connect v3 provides NO official broker-hosted API sandbox/paper server. Every
   snapshot emitted here carries `venue_extensions["execution_backend"] = "local_paper"` and
   `venue_extensions["simulated"] = True` so local paper state is NEVER mistaken for real Kite data.
-- Unlike the deleted legacy `gateway/adapter.py` and `runtime/feed.py` (which hardcoded
-  `INFY=1548.5`/`TCS=3890.0`, `cash=equity=250000`, constant fake bars, empty positions, and
-  immediately forced every order to `"filled"`), resting `LIMIT` orders stay
-  `OrderLifecycleStatus.OPEN` unless their limit price crosses an explicitly seeded BBO
-  (`seed_ticker`), and Kite domain invariants (`tag <= 20` chars, `variety='bo'` rejected, tick/lot
-  alignment, `CNC` Demat holding checks, `MIS`/`NRML` margin checks, duplicate `client_order_id`
-  rejection, and live MTM revaluation) are enforced identically to `venue_live`.
+- Enforces Kite domain invariants identically to `venue_live`: product-bucket isolation
+  (`CNC` vs `MIS` vs `NRML`), `LIMIT`/`SL`/`SL-M` trigger activation, `IOC` immediate-or-cancel
+  release, tick/lot alignment, duplicate `client_order_id` rejection, partial-fill VWAP settlement,
+  and live MTM revaluation.
 """
 
 from __future__ import annotations
@@ -36,6 +33,7 @@ from bt_api_base.contracts.models import (
     PositionSnapshot,
     QuantityUnit,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
 from bt_api_base.contracts.write_safety import (
@@ -45,9 +43,15 @@ from bt_api_base.contracts.write_safety import (
     WriteStatus,
 )
 
+from bt_api_zerodha.feeds.stock import (
+    VALID_KITE_ORDER_VARIETIES,
+    VALID_KITE_PRODUCTS,
+    VALID_KITE_VALIDITIES,
+)
 from bt_api_zerodha.normalization import (
     ALLOWED_ZERODHA_QUANTITY_UNITS,
     derive_zerodha_order_tag,
+    parse_strict_int,
     resolve_order_quantity_shares,
     to_decimal,
     validate_zerodha_quantity_unit,
@@ -56,8 +60,11 @@ from bt_api_zerodha.normalization import (
 __all__ = [
     "ACTIVE_PAPER_STATUSES",
     "DEFAULT_PAPER_REF_PRICES_INR",
+    "MAX_PAPER_HISTORY_ITEMS",
     "ZerodhaPaperExecutionMixin",
 ]
+
+MAX_PAPER_HISTORY_ITEMS = 10_000
 
 ACTIVE_PAPER_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     {
@@ -88,16 +95,26 @@ class ZerodhaPaperExecutionMixin:
     _initial_inr: Decimal
     _paper_balances: dict[str, dict[str, Decimal]]
     _paper_locked_by_oid: dict[str, tuple[str, Decimal]]
-    _paper_short_collateral: dict[tuple[str, str], Decimal]
+    _paper_short_collateral: dict[tuple[str, str, str], Decimal]
     _paper_orders: OrderedDict[str, OrderSnapshot]
     _paper_order_id_by_coid: dict[tuple[str, str], str]
     _paper_fills: list[FillSnapshot]
-    _paper_positions: dict[tuple[str, str], PositionSnapshot]
+    _paper_positions: dict[tuple[str, str, str], PositionSnapshot]
     _paper_seq: int
     _tickers: OrderedDict[str, TickerSnapshot]
     canonical_symbol: Callable[[str], str]
     get_instrument_spec: Callable[[str], InstrumentSpec]
     _emit_event: Callable[..., None]
+
+    @staticmethod
+    def _normalize_paper_product(raw_product: Any) -> str:
+        prod = str(raw_product or "MIS").strip().upper() or "MIS"
+        if prod not in VALID_KITE_PRODUCTS:
+            raise ContractError(
+                f"[ZERODHA] Invalid Kite product {raw_product!r}; "
+                f"expected one of {sorted(VALID_KITE_PRODUCTS)}"
+            )
+        return prod
 
     def _ensure_paper_account_locked(self, account_id: str) -> dict[str, Decimal]:
         if account_id not in self._paper_balances:
@@ -116,6 +133,27 @@ class ZerodhaPaperExecutionMixin:
         release = min(bal["locked"], locked_amt)
         bal["locked"] -= release
         bal["free"] += release
+
+    def _prune_paper_history_locked(self) -> None:
+        while len(self._paper_orders) > MAX_PAPER_HISTORY_ITEMS:
+            evict_oid = next(
+                (
+                    oid
+                    for oid, snap in self._paper_orders.items()
+                    if snap.status not in ACTIVE_PAPER_STATUSES
+                ),
+                None,
+            )
+            if evict_oid is None:
+                break
+            evicted = self._paper_orders.pop(evict_oid)
+            if evicted.client_order_id:
+                coid_key = (evicted.account_id, evicted.client_order_id)
+                if self._paper_order_id_by_coid.get(coid_key) == evict_oid:
+                    self._paper_order_id_by_coid.pop(coid_key, None)
+
+        if len(self._paper_fills) > MAX_PAPER_HISTORY_ITEMS:
+            del self._paper_fills[: len(self._paper_fills) - MAX_PAPER_HISTORY_ITEMS]
 
     def _quantity_to_shares_locked(
         self,
@@ -142,11 +180,12 @@ class ZerodhaPaperExecutionMixin:
         *,
         account_id: str,
         canon: str,
+        product: str,
         spec: InstrumentSpec,
         exclude_order_id: str | None = None,
     ) -> tuple[Decimal, Decimal]:
-        """Return `(free_long_shares, free_short_shares)` net of resting open opposite orders."""
-        pos = self._paper_positions.get((account_id, canon))
+        """Return `(free_long_shares, free_short_shares)` within `(account, symbol, product)`."""
+        pos = self._paper_positions.get((account_id, canon, product))
         long_shares = Decimal("0")
         short_shares = Decimal("0")
         if pos is not None and pos.quantity > Decimal("0"):
@@ -161,9 +200,11 @@ class ZerodhaPaperExecutionMixin:
         for oid, ord_snap in self._paper_orders.items():
             if oid == exclude_order_id:
                 continue
+            ord_prod = str(ord_snap.venue_extensions.get("product") or "MIS").strip().upper()
             if (
                 ord_snap.account_id != account_id
                 or ord_snap.symbol != canon
+                or ord_prod != product
                 or ord_snap.status not in ACTIVE_PAPER_STATUSES
             ):
                 continue
@@ -191,10 +232,11 @@ class ZerodhaPaperExecutionMixin:
         spec: InstrumentSpec,
         exclude_order_id: str | None = None,
     ) -> tuple[Decimal | None, tuple[str, str] | None]:
-        """Compute `(required_margin_inr, error_code_and_msg)` for a paper order."""
+        """Compute `(required_margin_inr, error_code_and_msg)` isolated per Kite product bucket."""
         free_long, free_short = self._free_position_shares_locked(
             account_id=account_id,
             canon=canon,
+            product=product,
             spec=spec,
             exclude_order_id=exclude_order_id,
         )
@@ -202,7 +244,7 @@ class ZerodhaPaperExecutionMixin:
             uncovered_buy = max(Decimal("0"), shares_dec - free_short)
             return (ref_price * uncovered_buy).quantize(Decimal("0.01")), None
 
-        # SELL side
+        # SELL side: CNC delivery strictly requires settled/free CNC Demat holdings
         if product == "CNC" and shares_dec > free_long:
             return None, (
                 "HoldingException",
@@ -221,13 +263,14 @@ class ZerodhaPaperExecutionMixin:
     ) -> tuple[OrderSnapshot, FillSnapshot, PositionSnapshot]:
         self._paper_seq += 1
         spec = self.get_instrument_spec(order.symbol)
+        product = str(order.venue_extensions.get("product") or "MIS").strip().upper() or "MIS"
         fill_shares = self._quantity_to_shares_locked(fill_qty, order.quantity_unit, spec)
 
         # 1. Release resting order margin reservation back to `free` before applying settlement
         self._release_paper_order_lock_locked(order.order_id)
         bal = self._ensure_paper_account_locked(order.account_id)
 
-        pos_key = (order.account_id, order.symbol)
+        pos_key = (order.account_id, order.symbol, product)
         existing_pos = self._paper_positions.get(pos_key)
         signed_existing_shares = Decimal("0")
         prev_avg = fill_price
@@ -335,7 +378,7 @@ class ZerodhaPaperExecutionMixin:
                 "exchange": "ZERODHA",
                 "execution_backend": "local_paper",
                 "simulated": True,
-                "product": str(order.venue_extensions.get("product") or "MIS"),
+                "product": product,
             },
         )
         if new_signed_shares == Decimal("0"):
@@ -343,6 +386,46 @@ class ZerodhaPaperExecutionMixin:
             self._paper_short_collateral.pop(pos_key, None)
         else:
             self._paper_positions[pos_key] = pos_snap
+
+        prev_filled = order.filled_quantity
+        new_filled = min(order.quantity, prev_filled + fill_qty)
+        if (
+            prev_filled > Decimal("0")
+            and order.avg_fill_price is not None
+            and order.avg_fill_price > Decimal("0")
+        ):
+            vwap_fill_px = (
+                (prev_filled * order.avg_fill_price) + (fill_qty * fill_price)
+            ) / new_filled
+        else:
+            vwap_fill_px = fill_price
+
+        is_complete = new_filled >= order.quantity
+        new_status = (
+            OrderLifecycleStatus.FILLED if is_complete else OrderLifecycleStatus.PARTIALLY_FILLED
+        )
+
+        # Re-lock margin for any remaining unfilled portion of a partial execution
+        if not is_complete:
+            rem_qty = max(Decimal("0"), order.quantity - new_filled)
+            rem_shares = self._quantity_to_shares_locked(rem_qty, order.quantity_unit, spec)
+            ref_px = order.price or fill_price
+            rem_req, _ = self._compute_required_order_margin_locked(
+                account_id=order.account_id,
+                canon=order.symbol,
+                side=order.side,
+                product=product,
+                shares_dec=rem_shares,
+                ref_price=ref_px,
+                spec=spec,
+                exclude_order_id=order.order_id,
+            )
+            if rem_req is not None and rem_req > Decimal("0"):
+                lock_amt = min(bal["free"], rem_req)
+                if lock_amt > Decimal("0"):
+                    bal["free"] -= lock_amt
+                    bal["locked"] += lock_amt
+                    self._paper_locked_by_oid[order.order_id] = (order.account_id, lock_amt)
 
         filled_order = OrderSnapshot(
             route=order.route,
@@ -352,12 +435,12 @@ class ZerodhaPaperExecutionMixin:
             client_order_id=order.client_order_id,
             side=order.side,
             order_type=order.order_type,
-            status=OrderLifecycleStatus.FILLED,
+            status=new_status,
             quantity=order.quantity,
-            filled_quantity=order.quantity,
+            filled_quantity=new_filled,
             quantity_unit=order.quantity_unit,
             price=order.price,
-            avg_fill_price=fill_price,
+            avg_fill_price=vwap_fill_px,
             position_effect=order.position_effect,
             strategy_id=order.strategy_id,
             updated_at_utc=now_utc,
@@ -388,9 +471,11 @@ class ZerodhaPaperExecutionMixin:
                 "exchange": "ZERODHA",
                 "execution_backend": "local_paper",
                 "simulated": True,
+                "product": product,
             },
         )
         self._paper_fills.append(fill_snap)
+        self._prune_paper_history_locked()
         return filled_order, fill_snap, pos_snap
 
     def _revalue_paper_positions_locked(
@@ -431,7 +516,7 @@ class ZerodhaPaperExecutionMixin:
         """Return `(total_unrealized_pnl, long_market_value)` across open paper positions."""
         total_unrl = Decimal("0")
         long_mkt_val = Decimal("0")
-        for (acct, sym), pos in self._paper_positions.items():
+        for (acct, sym, _prod), pos in self._paper_positions.items():
             if acct != account_id or pos.quantity <= Decimal("0"):
                 continue
             total_unrl += pos.unrealized_pnl or Decimal("0")
@@ -442,6 +527,102 @@ class ZerodhaPaperExecutionMixin:
                 long_mkt_val += (mark * shares).quantize(Decimal("0.01"))
         return total_unrl, long_mkt_val
 
+    def _try_match_single_paper_order_locked(
+        self,
+        order: OrderSnapshot,
+        ticker: TickerSnapshot,
+        *,
+        now_utc: datetime,
+    ) -> tuple[OrderSnapshot, FillSnapshot | None]:
+        """Evaluate stop trigger (`SL`/`SL-M`) and limit crossing against `ticker`."""
+        rem_qty = max(Decimal("0"), order.quantity - order.filled_quantity)
+        if rem_qty <= Decimal("0"):
+            return order, None
+
+        ask_px = ticker.ask_price or ticker.last_price
+        bid_px = ticker.bid_price or ticker.last_price
+        trig_ref_px = ticker.last_price or (ask_px if order.side == OrderSide.BUY else bid_px)
+
+        if order.order_type in {OrderType.STOP_LIMIT, OrderType.STOP_MARKET}:
+            triggered = bool(order.venue_extensions.get("stop_triggered"))
+            if not triggered:
+                raw_trig = order.venue_extensions.get("trigger_price")
+                trig_px = to_decimal(raw_trig, "0")
+                if trig_px <= Decimal("0") or trig_ref_px is None:
+                    return order, None
+                if (order.side == OrderSide.BUY and trig_ref_px >= trig_px) or (
+                    order.side == OrderSide.SELL and trig_ref_px <= trig_px
+                ):
+                    triggered = True
+                if not triggered:
+                    return order, None
+                order = OrderSnapshot(
+                    route=order.route,
+                    account_id=order.account_id,
+                    symbol=order.symbol,
+                    order_id=order.order_id,
+                    client_order_id=order.client_order_id,
+                    side=order.side,
+                    order_type=order.order_type,
+                    status=order.status,
+                    quantity=order.quantity,
+                    filled_quantity=order.filled_quantity,
+                    quantity_unit=order.quantity_unit,
+                    price=order.price,
+                    avg_fill_price=order.avg_fill_price,
+                    position_effect=order.position_effect,
+                    strategy_id=order.strategy_id,
+                    updated_at_utc=now_utc,
+                    venue_extensions={**dict(order.venue_extensions), "stop_triggered": True},
+                )
+                self._paper_orders[order.order_id] = order
+
+            if order.order_type == OrderType.STOP_MARKET:
+                exec_px = ask_px if order.side == OrderSide.BUY else bid_px
+                if exec_px is None or exec_px <= Decimal("0"):
+                    return order, None
+                f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                    order=order,
+                    fill_price=exec_px,
+                    fill_qty=rem_qty,
+                    now_utc=now_utc,
+                )
+                return f_ord, f_fill
+
+        if order.order_type == OrderType.MARKET:
+            exec_px = (
+                (ask_px or self._resolve_paper_ref_price_locked(order.symbol, order.side))
+                if order.side == OrderSide.BUY
+                else (bid_px or self._resolve_paper_ref_price_locked(order.symbol, order.side))
+            )
+            f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                order=order,
+                fill_price=exec_px,
+                fill_qty=rem_qty,
+                now_utc=now_utc,
+            )
+            return f_ord, f_fill
+
+        if order.price is None:
+            return order, None
+        if order.side == OrderSide.BUY and ask_px is not None and order.price >= ask_px:
+            f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                order=order,
+                fill_price=min(order.price, ask_px),
+                fill_qty=rem_qty,
+                now_utc=now_utc,
+            )
+            return f_ord, f_fill
+        if order.side == OrderSide.SELL and bid_px is not None and order.price <= bid_px:
+            f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                order=order,
+                fill_price=max(order.price, bid_px),
+                fill_qty=rem_qty,
+                now_utc=now_utc,
+            )
+            return f_ord, f_fill
+        return order, None
+
     def _match_resting_paper_orders_locked(
         self,
         canon_symbol: str,
@@ -449,31 +630,15 @@ class ZerodhaPaperExecutionMixin:
     ) -> list[tuple[str | None, object]]:
         events: list[tuple[str | None, object]] = []
         now_utc = ticker.observed_at_utc
-        ask_px = ticker.ask_price or ticker.last_price
-        bid_px = ticker.bid_price or ticker.last_price
         for _oid, order in list(self._paper_orders.items()):
             if order.symbol != canon_symbol or order.status not in ACTIVE_PAPER_STATUSES:
                 continue
-            if order.price is None:
-                continue
-            if order.side == OrderSide.BUY and ask_px is not None and order.price >= ask_px:
-                f_ord, f_fill, _pos = self._apply_paper_fill_locked(
-                    order=order,
-                    fill_price=min(order.price, ask_px),
-                    fill_qty=order.quantity,
-                    now_utc=now_utc,
-                )
-                events.append((f_ord.strategy_id, f_ord))
-                events.append((f_fill.strategy_id, f_fill))
-            elif order.side == OrderSide.SELL and bid_px is not None and order.price <= bid_px:
-                f_ord, f_fill, _pos = self._apply_paper_fill_locked(
-                    order=order,
-                    fill_price=max(order.price, bid_px),
-                    fill_qty=order.quantity,
-                    now_utc=now_utc,
-                )
-                events.append((f_ord.strategy_id, f_ord))
-                events.append((f_fill.strategy_id, f_fill))
+            updated_ord, fill_ev = self._try_match_single_paper_order_locked(
+                order, ticker, now_utc=now_utc
+            )
+            if fill_ev is not None:
+                events.append((updated_ord.strategy_id, updated_ord))
+                events.append((fill_ev.strategy_id, fill_ev))
         return events
 
     def _paper_place_order(
@@ -494,8 +659,8 @@ class ZerodhaPaperExecutionMixin:
             )
 
         variety = str(ext.get("variety") or "regular").strip().lower()
-        product = str(ext.get("product") or "MIS").strip().upper()
-        if variety == "bo" or product == "BO":
+        raw_prod = str(ext.get("product") or "MIS").strip().upper()
+        if variety == "bo" or raw_prod == "BO":
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
                 intent_id=grant.intent_id,
@@ -504,8 +669,18 @@ class ZerodhaPaperExecutionMixin:
                 error_code="InputException",
                 error_message="Bracket Order (BO) was discontinued on Zerodha Kite Connect v3",
             )
+        if variety not in VALID_KITE_ORDER_VARIETIES:
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="InputException",
+                error_message=f"Unsupported Kite order variety {variety!r}",
+            )
 
         try:
+            product = self._normalize_paper_product(raw_prod)
             validate_zerodha_quantity_unit(self.descriptor.route_key, request)
             canon = self.canonical_symbol(request.symbol)
             spec = self.get_instrument_spec(canon)
@@ -513,6 +688,30 @@ class ZerodhaPaperExecutionMixin:
             coid = request.client_order_id or native_id.client_order_id
             explicit_tag = str(ext.get("tag")).strip() if ext.get("tag") is not None else None
             tag_str = derive_zerodha_order_tag(coid, explicit_tag=explicit_tag)
+            validity = (
+                str(ext.get("validity")).strip().upper()
+                if ext.get("validity") is not None and str(ext.get("validity")).strip()
+                else ("IOC" if request.time_in_force == TimeInForce.IOC else "DAY")
+            )
+            if validity not in VALID_KITE_VALIDITIES:
+                raise ContractError(f"[ZERODHA] Invalid Kite validity {validity!r}")
+            if validity == "TTL":
+                if ext.get("validity_ttl") is None:
+                    raise ContractError(
+                        "[ZERODHA] validity='TTL' requires positive integer validity_ttl"
+                    )
+                parse_strict_int(ext["validity_ttl"], field_name="validity_ttl", min_value=1)
+
+            ext_trig: Decimal | None = None
+            if ext.get("trigger_price") is not None:
+                ext_trig = to_decimal(ext["trigger_price"], default=None)
+                if ext_trig <= Decimal("0"):
+                    raise ContractError(
+                        f"[ZERODHA] trigger_price must be > 0, got {ext['trigger_price']!r}"
+                    )
+            if request.stop_price is not None and request.stop_price <= Decimal("0"):
+                raise ContractError(f"[ZERODHA] stop_price must be > 0, got {request.stop_price!r}")
+            trig_px = request.stop_price if request.stop_price is not None else ext_trig
         except (UnsupportedQuantityConversionError, ContractError) as exc:
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
@@ -523,6 +722,30 @@ class ZerodhaPaperExecutionMixin:
                 error_message=str(exc),
             )
 
+        if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+            request.price is None or request.price <= Decimal("0")
+        ):
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="InputException",
+                error_message=f"Kite {request.order_type.value} order requires price > 0",
+            )
+        if request.order_type in {OrderType.STOP_LIMIT, OrderType.STOP_MARKET} and (
+            trig_px is None or trig_px <= Decimal("0")
+        ):
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="InputException",
+                error_message=(
+                    f"Kite {request.order_type.value} order requires stop_price/trigger_price > 0"
+                ),
+            )
         if request.price is not None and (request.price % spec.tick_size) != Decimal("0"):
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
@@ -531,6 +754,17 @@ class ZerodhaPaperExecutionMixin:
                 native_identity=native_id,
                 error_code="InputException",
                 error_message=f"Price {request.price} not aligned to tick_size {spec.tick_size}",
+            )
+        if trig_px is not None and (trig_px % spec.tick_size) != Decimal("0"):
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="InputException",
+                error_message=(
+                    f"Trigger price {trig_px} not aligned to tick_size {spec.tick_size}"
+                ),
             )
 
         with self._lock:
@@ -552,7 +786,7 @@ class ZerodhaPaperExecutionMixin:
             ref_px = (
                 request.price
                 if request.price is not None
-                else self._resolve_paper_ref_price_locked(canon, request.side)
+                else (trig_px or self._resolve_paper_ref_price_locked(canon, request.side))
             )
             required, hold_err = self._compute_required_order_margin_locked(
                 account_id=native_id.account_id,
@@ -593,6 +827,19 @@ class ZerodhaPaperExecutionMixin:
                 bal["locked"] += req_margin
                 self._paper_locked_by_oid[oid] = (native_id.account_id, req_margin)
 
+            snap_ext: dict[str, Any] = {
+                "exchange": "ZERODHA",
+                "execution_backend": "local_paper",
+                "simulated": True,
+                "tag": tag_str,
+                "variety": variety,
+                "product": product,
+                "validity": validity,
+            }
+            if trig_px is not None:
+                snap_ext["trigger_price"] = str(trig_px)
+                snap_ext["stop_triggered"] = False
+
             snap = OrderSnapshot(
                 route=self.descriptor.route_key,
                 account_id=native_id.account_id,
@@ -610,14 +857,7 @@ class ZerodhaPaperExecutionMixin:
                 position_effect=request.position_effect,
                 strategy_id=request.strategy_id,
                 updated_at_utc=now_utc,
-                venue_extensions={
-                    "exchange": "ZERODHA",
-                    "execution_backend": "local_paper",
-                    "simulated": True,
-                    "tag": tag_str,
-                    "variety": variety,
-                    "product": product,
-                },
+                venue_extensions=snap_ext,
             )
             self._paper_orders[oid] = snap
             self._paper_order_id_by_coid[(native_id.account_id, coid)] = oid
@@ -640,27 +880,35 @@ class ZerodhaPaperExecutionMixin:
                     fill_qty=eff_qty,
                     now_utc=now_utc,
                 )
-            elif seeded_tk is not None and request.price is not None:
-                ask_px = seeded_tk.ask_price or seeded_tk.last_price
-                bid_px = seeded_tk.bid_price or seeded_tk.last_price
-                if request.side == OrderSide.BUY and ask_px is not None and request.price >= ask_px:
-                    snap, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=snap,
-                        fill_price=min(request.price, ask_px),
-                        fill_qty=eff_qty,
-                        now_utc=now_utc,
-                    )
-                elif (
-                    request.side == OrderSide.SELL
-                    and bid_px is not None
-                    and request.price <= bid_px
-                ):
-                    snap, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=snap,
-                        fill_price=max(request.price, bid_px),
-                        fill_qty=eff_qty,
-                        now_utc=now_utc,
-                    )
+            elif seeded_tk is not None:
+                snap, fill_ev = self._try_match_single_paper_order_locked(
+                    snap, seeded_tk, now_utc=now_utc
+                )
+
+            # IOC (Immediate-Or-Cancel): any unfilled remaining portion is canceled immediately
+            if validity == "IOC" and snap.status in ACTIVE_PAPER_STATUSES:
+                self._release_paper_order_lock_locked(snap.order_id)
+                snap = OrderSnapshot(
+                    route=snap.route,
+                    account_id=snap.account_id,
+                    symbol=snap.symbol,
+                    order_id=snap.order_id,
+                    client_order_id=snap.client_order_id,
+                    side=snap.side,
+                    order_type=snap.order_type,
+                    status=OrderLifecycleStatus.CANCELED,
+                    quantity=snap.quantity,
+                    filled_quantity=snap.filled_quantity,
+                    quantity_unit=snap.quantity_unit,
+                    price=snap.price,
+                    avg_fill_price=snap.avg_fill_price,
+                    position_effect=snap.position_effect,
+                    strategy_id=snap.strategy_id,
+                    updated_at_utc=now_utc,
+                    venue_extensions=dict(snap.venue_extensions),
+                )
+                self._paper_orders[snap.order_id] = snap
+            self._prune_paper_history_locked()
 
         if fill_ev is not None:
             self._emit_event(
@@ -732,7 +980,12 @@ class ZerodhaPaperExecutionMixin:
                         f"Paper order {existing.order_id} is already {existing.status.value}"
                     ),
                 )
-            if request.new_price is None and request.new_quantity is None:
+            ext = request.venue_extensions
+            if (
+                request.new_price is None
+                and request.new_quantity is None
+                and ext.get("new_trigger_price") is None
+            ):
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
                     intent_id=grant.intent_id,
@@ -764,6 +1017,33 @@ class ZerodhaPaperExecutionMixin:
                 request.new_quantity if request.new_quantity is not None else existing.quantity
             )
 
+            new_trig: Decimal | None = None
+            if ext.get("new_trigger_price") is not None:
+                try:
+                    new_trig = to_decimal(ext["new_trigger_price"], default=None)
+                    if new_trig <= Decimal("0"):
+                        raise ContractError("new_trigger_price must be > 0")
+                except ContractError as exc:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="InputException",
+                        error_message=str(exc),
+                    )
+                if (new_trig % spec.tick_size) != Decimal("0"):
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="InputException",
+                        error_message=(
+                            f"Amended trigger_price {new_trig} not aligned to {spec.tick_size}"
+                        ),
+                    )
+
             if new_qty <= Decimal("0") or new_qty != new_qty.to_integral_value():
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
@@ -791,7 +1071,9 @@ class ZerodhaPaperExecutionMixin:
                     error_code="InputException",
                     error_message="Amended quantity must exceed already filled quantity",
                 )
-            if new_px is not None and (new_px % spec.tick_size) != Decimal("0"):
+            if new_px is not None and (
+                new_px <= Decimal("0") or (new_px % spec.tick_size) != Decimal("0")
+            ):
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
                     intent_id=grant.intent_id,
@@ -799,23 +1081,26 @@ class ZerodhaPaperExecutionMixin:
                     native_identity=native_id,
                     error_code="InputException",
                     error_message=(
-                        f"Amended price {new_px} not aligned to tick_size {spec.tick_size}"
+                        f"Amended price {new_px} must be > 0 and aligned to {spec.tick_size}"
                     ),
                 )
 
-            new_shares = self._quantity_to_shares_locked(new_qty, q_unit, spec)
-            product = str(existing.venue_extensions.get("product") or "MIS").upper()
+            rem_qty = max(Decimal("0"), new_qty - existing.filled_quantity)
+            rem_shares = self._quantity_to_shares_locked(rem_qty, q_unit, spec)
+            product = str(existing.venue_extensions.get("product") or "MIS").strip().upper()
             ref_px = (
                 new_px
                 if new_px is not None
-                else self._resolve_paper_ref_price_locked(existing.symbol, existing.side)
+                else (
+                    new_trig or self._resolve_paper_ref_price_locked(existing.symbol, existing.side)
+                )
             )
             required, hold_err = self._compute_required_order_margin_locked(
                 account_id=existing.account_id,
                 canon=existing.symbol,
                 side=existing.side,
                 product=product,
-                shares_dec=new_shares,
+                shares_dec=rem_shares,
                 ref_price=ref_px,
                 spec=spec,
                 exclude_order_id=existing.order_id,
@@ -855,6 +1140,11 @@ class ZerodhaPaperExecutionMixin:
                 self._paper_locked_by_oid[existing.order_id] = (existing.account_id, req_margin)
 
             now_utc = datetime.now(UTC)
+            updated_ext = dict(existing.venue_extensions)
+            if new_trig is not None:
+                updated_ext["trigger_price"] = str(new_trig)
+                updated_ext["stop_triggered"] = False
+
             amended = OrderSnapshot(
                 route=existing.route,
                 account_id=existing.account_id,
@@ -872,41 +1162,16 @@ class ZerodhaPaperExecutionMixin:
                 position_effect=existing.position_effect,
                 strategy_id=existing.strategy_id,
                 updated_at_utc=now_utc,
-                venue_extensions=dict(existing.venue_extensions),
+                venue_extensions=updated_ext,
             )
             self._paper_orders[amended.order_id] = amended
 
-            # Immediately match if amended price crosses the seeded BBO!
+            # Immediately evaluate trigger/limit crossing against seeded BBO!
             seeded_tk = self._tickers.get(amended.symbol)
-            am_px = amended.price
-            if seeded_tk is not None and am_px is not None:
-                ask_px = seeded_tk.ask_price or seeded_tk.last_price
-                bid_px = seeded_tk.bid_price or seeded_tk.last_price
-                rem_qty = max(Decimal("0"), amended.quantity - amended.filled_quantity)
-                if (
-                    amended.side == OrderSide.BUY
-                    and ask_px is not None
-                    and am_px >= ask_px
-                    and rem_qty > Decimal("0")
-                ):
-                    amended, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=amended,
-                        fill_price=min(am_px, ask_px),
-                        fill_qty=rem_qty,
-                        now_utc=now_utc,
-                    )
-                elif (
-                    amended.side == OrderSide.SELL
-                    and bid_px is not None
-                    and am_px <= bid_px
-                    and rem_qty > Decimal("0")
-                ):
-                    amended, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=amended,
-                        fill_price=max(am_px, bid_px),
-                        fill_qty=rem_qty,
-                        now_utc=now_utc,
-                    )
+            if seeded_tk is not None:
+                amended, fill_ev = self._try_match_single_paper_order_locked(
+                    amended, seeded_tk, now_utc=now_utc
+                )
 
         if fill_ev is not None:
             self._emit_event(

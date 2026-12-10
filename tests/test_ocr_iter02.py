@@ -557,3 +557,245 @@ def test_ocr04_async_non_blocking_token_resolution_and_full_sync_async_parity() 
                 await feed.async_get_kline("NSE:NEWSTOCK", "1m", count=0)
 
     asyncio.run(_run())
+
+
+# ── OCR-05: Local Paper Product-Bucket Isolation, SL/SL-M/IOC/FOK & Partial-Fill VWAP ──
+def test_ocr05_paper_product_isolation_sl_slm_ioc_fok_and_partial_fill_vwap() -> None:
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from bt_api_base.contracts.errors import CapabilityNotSupportedError
+    from bt_api_base.contracts.models import (
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderType,
+        PositionSnapshot,
+        TickerSnapshot,
+        TimeInForce,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+
+    from bt_api_zerodha.live_route_driver import ZerodhaLiveRouteDriver
+    from bt_api_zerodha.manifest import build_manifest
+
+    @dataclass
+    class _Cfg:
+        account_id: str = "AB1234"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(default_factory=lambda: {"initial_equity_inr": "100000"})
+
+    manifest = build_manifest()
+    desc = manifest.routes["ZERODHA___STK"]
+
+    def _grant(
+        drv: ZerodhaLiveRouteDriver, idx: int, coid: str | None = None
+    ) -> WriteAdmissionGrant:
+        nid = drv.reserve_native_identity(account_id="AB1234", client_order_id=coid)
+        return WriteAdmissionGrant(
+            intent_id=f"ocr05-{idx}",
+            route="ZERODHA___STK",
+            session_generation=drv.current_session_generation(),
+            native_identity=nid,
+        )
+
+    with ZerodhaLiveRouteDriver(manifest=manifest, descriptor=desc, route_config=_Cfg()) as drv:
+        # 1. Seed both MIS (10) and CNC (4) on NSE:INFY -> zero cross-product overwrite
+        now0 = datetime.now(UTC)
+        drv.seed_positions(
+            [
+                PositionSnapshot(
+                    route="ZERODHA___STK",
+                    account_id="AB1234",
+                    symbol="NSE:INFY",
+                    position_side="LONG",
+                    quantity=Decimal("10"),
+                    quantity_unit="shares",
+                    avg_entry_price=Decimal("1500.00"),
+                    mark_price=Decimal("1550.00"),
+                    unrealized_pnl=Decimal("500.00"),
+                    observed_at_utc=now0,
+                    venue_extensions={"product": "MIS"},
+                ),
+                PositionSnapshot(
+                    route="ZERODHA___STK",
+                    account_id="AB1234",
+                    symbol="NSE:INFY",
+                    position_side="LONG",
+                    quantity=Decimal("4"),
+                    quantity_unit="shares",
+                    avg_entry_price=Decimal("1400.00"),
+                    mark_price=Decimal("1550.00"),
+                    unrealized_pnl=Decimal("600.00"),
+                    observed_at_utc=now0,
+                    venue_extensions={"product": "CNC"},
+                ),
+            ]
+        )
+        assert len(drv.fetch_positions("AB1234")) == 2
+
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="ZERODHA___STK",
+                symbol="NSE:INFY",
+                last_price=Decimal("1550.00"),
+                bid_price=Decimal("1549.95"),
+                ask_price=Decimal("1550.00"),
+                observed_at_utc=now0,
+            )
+        )
+
+        # CNC SELL of 6 shares MUST fail with HoldingException (only 4 CNC shares; MIS 10 isolated!)
+        cnc_fail = drv.send_single_write(
+            _grant(drv, 1, "OCR05-CNC-FAIL"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.SELL,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("6"),
+                quantity_unit="shares",
+                price=Decimal("1560.00"),
+                client_order_id="OCR05-CNC-FAIL",
+                venue_extensions={"product": "CNC"},
+            ),
+        )
+        assert cnc_fail.status == WriteStatus.DEFINITE_REJECT
+        assert cnc_fail.error_code == "HoldingException"
+
+        # 2. TimeInForce.FOK MUST raise CapabilityNotSupportedError in local_paper too
+        with pytest.raises(CapabilityNotSupportedError, match="FOK"):
+            drv.send_single_write(
+                _grant(drv, 2, "OCR05-FOK"),
+                "place_order",
+                OrderRequest(
+                    symbol="NSE:INFY",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1"),
+                    quantity_unit="shares",
+                    price=Decimal("1540.00"),
+                    time_in_force=TimeInForce.FOK,
+                ),
+            )
+
+        # 3. Uncrossed TimeInForce.IOC order MUST immediately cancel and release locked margin
+        ioc_out = drv.send_single_write(
+            _grant(drv, 3, "OCR05-IOC"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1540.00"),
+                time_in_force=TimeInForce.IOC,
+                client_order_id="OCR05-IOC",
+            ),
+        )
+        assert ioc_out.status == WriteStatus.SENT
+        assert ioc_out.order is not None
+        assert ioc_out.order.status == OrderLifecycleStatus.CANCELED
+        assert drv.fetch_balances("AB1234")[0].locked == Decimal("0")
+
+        # 4. BUY STOP_LIMIT (stop=1560, price=1565) at ask=1550 stays OPEN until trigger >= 1560
+        sl_out = drv.send_single_write(
+            _grant(drv, 4, "OCR05-SL"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("2"),
+                quantity_unit="shares",
+                price=Decimal("1565.00"),
+                stop_price=Decimal("1560.00"),
+                client_order_id="OCR05-SL",
+            ),
+        )
+        assert sl_out.status == WriteStatus.SENT
+        assert sl_out.order is not None
+        assert sl_out.order.status == OrderLifecycleStatus.OPEN
+
+        # BUY STOP_MARKET (stop=1560) also waits for trigger >= 1560
+        slm_out = drv.send_single_write(
+            _grant(drv, 5, "OCR05-SLM"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("2"),
+                quantity_unit="shares",
+                stop_price=Decimal("1560.00"),
+                client_order_id="OCR05-SLM",
+            ),
+        )
+        assert slm_out.status == WriteStatus.SENT
+        assert slm_out.order is not None
+        assert slm_out.order.status == OrderLifecycleStatus.OPEN
+
+        # Move market to 1561.00 (>= 1560 trigger, <= 1565 limit) -> SL and SL-M trigger & fill
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="ZERODHA___STK",
+                symbol="NSE:INFY",
+                last_price=Decimal("1561.00"),
+                bid_price=Decimal("1560.95"),
+                ask_price=Decimal("1561.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        sl_final = drv.get_order("AB1234", "NSE:INFY", client_order_id="OCR05-SL")
+        slm_final = drv.get_order("AB1234", "NSE:INFY", client_order_id="OCR05-SLM")
+        assert sl_final is not None and sl_final.status == OrderLifecycleStatus.FILLED
+        assert slm_final is not None and slm_final.status == OrderLifecycleStatus.FILLED
+
+        # 5. Partial-fill resting completion settles only remaining shares with exact VWAP
+        p_rest = drv.send_single_write(
+            _grant(drv, 6, "OCR05-PART"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:TCS",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("3800.00"),
+                client_order_id="OCR05-PART",
+            ),
+        )
+        assert p_rest.order is not None
+        # Simulate first partial fill of 4 shares @ 3790.00
+        with drv._lock:
+            p_mid, _, _ = drv._apply_paper_fill_locked(
+                order=p_rest.order,
+                fill_price=Decimal("3790.00"),
+                fill_qty=Decimal("4"),
+                now_utc=datetime.now(UTC),
+            )
+        assert p_mid.status == OrderLifecycleStatus.PARTIALLY_FILLED
+        assert p_mid.filled_quantity == Decimal("4")
+
+        # Seed crossing ticker @ 3800.00 -> fills remaining 6 shares (total 10, VWAP = 3796.00)
+        drv.seed_ticker(
+            TickerSnapshot(
+                route="ZERODHA___STK",
+                symbol="NSE:TCS",
+                last_price=Decimal("3800.00"),
+                bid_price=Decimal("3799.95"),
+                ask_price=Decimal("3800.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        tcs_ord = drv.get_order("AB1234", "NSE:TCS", client_order_id="OCR05-PART")
+        assert tcs_ord is not None
+        assert tcs_ord.status == OrderLifecycleStatus.FILLED
+        assert tcs_ord.filled_quantity == Decimal("10")
+        assert tcs_ord.avg_fill_price == Decimal("3796.00")
+        tcs_pos = [p for p in drv.fetch_positions("AB1234") if p.symbol == "NSE:TCS"]
+        assert len(tcs_pos) == 1
+        assert tcs_pos[0].quantity == Decimal("10")

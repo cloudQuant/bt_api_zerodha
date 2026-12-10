@@ -53,6 +53,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     PositionSnapshot,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor, VenuePluginManifest
 from bt_api_base.contracts.write_safety import (
@@ -252,11 +253,11 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
         self._paper_balances: dict[str, dict[str, Decimal]] = {}
         self._ensure_paper_account_locked(self._account_id)
         self._paper_locked_by_oid: dict[str, tuple[str, Decimal]] = {}
-        self._paper_short_collateral: dict[tuple[str, str], Decimal] = {}
+        self._paper_short_collateral: dict[tuple[str, str, str], Decimal] = {}
         self._paper_orders: OrderedDict[str, OrderSnapshot] = OrderedDict()
         self._paper_order_id_by_coid: dict[tuple[str, str], str] = {}
         self._paper_fills: list[FillSnapshot] = []
-        self._paper_positions: dict[tuple[str, str], PositionSnapshot] = {}
+        self._paper_positions: dict[tuple[str, str, str], PositionSnapshot] = {}
         self._paper_seq: int = 0
 
     @property
@@ -482,7 +483,9 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
             for p in positions:
                 acct = p.account_id or self._account_id
                 canon = self.canonical_symbol(p.symbol)
-                self._paper_positions[(acct, canon)] = PositionSnapshot(
+                prod = self._normalize_paper_product(p.venue_extensions.get("product"))
+                ext = {**dict(p.venue_extensions), "product": prod}
+                self._paper_positions[(acct, canon, prod)] = PositionSnapshot(
                     route=self.descriptor.route_key,
                     account_id=acct,
                     symbol=canon,
@@ -494,7 +497,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                     unrealized_pnl=p.unrealized_pnl,
                     strategy_id=p.strategy_id,
                     observed_at_utc=p.observed_at_utc,
-                    venue_extensions=dict(p.venue_extensions),
+                    venue_extensions=ext,
                 )
 
     def load_instruments_specs(self, payload: Any) -> int:
@@ -559,6 +562,10 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
         if operation == "place_order":
             if not isinstance(request, OrderRequest):
                 raise ContractError("[ZERODHA___STK] place_order requires OrderRequest")
+            if request.time_in_force == TimeInForce.FOK:
+                raise CapabilityNotSupportedError(
+                    "[ZERODHA___STK] Kite Connect validity supports DAY, IOC, and TTL only (no FOK)"
+                )
             native_id = grant.consume(expected_generation=self.current_session_generation())
             return self._paper_place_order(grant, native_id, request)
         if operation == "amend_order":
@@ -847,7 +854,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
                 short_unrl = sum(
                     (
                         (pos.unrealized_pnl or Decimal("0"))
-                        for (acct, _sym), pos in self._paper_positions.items()
+                        for (acct, _sym, _prod), pos in self._paper_positions.items()
                         if acct == account_id and pos.position_side == "SHORT"
                     ),
                     Decimal("0"),
