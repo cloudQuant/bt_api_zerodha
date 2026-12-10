@@ -894,3 +894,122 @@ def test_ocr06_container_cross_symbol_isolation_depth_bbo_aggregation_and_bar_oi
     assert len(bar_snaps) == 1
     assert bar_snaps[0].high == Decimal("1550.0")
     assert bar_snaps[0].low == Decimal("1543.0")
+
+
+# ── OCR-07: Negative Net Margin Clamping, Numeric Fill Cursor Sort & IST Timestamp Parsing ──
+def test_ocr07_negative_net_margin_clamping_numeric_fill_cursor_and_timestamp_parsing() -> None:
+    from dataclasses import dataclass, field
+    from decimal import Decimal
+    from zoneinfo import ZoneInfo
+
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.containers import extract_kite_margins_metrics
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+    from bt_api_zerodha.live_route_driver import ZerodhaLiveRouteDriver
+    from bt_api_zerodha.manifest import build_manifest
+    from bt_api_zerodha.normalization import parse_zerodha_timestamp_utc
+    from tests.conftest import TEST_ACCESS_TOKEN, TEST_API_KEY, TEST_API_SECRET, TEST_USER_ID
+
+    # 1. Negative 'net' margin deficit MUST clamp available_margin to 0 (never fall back to cash!)
+    deficit_payload = {
+        "status": "success",
+        "data": {
+            "equity": {
+                "enabled": True,
+                "net": -30000.0,
+                "available": {
+                    "cash": 100000.0,
+                    "opening_balance": 100000.0,
+                    "live_balance": 85000.0,
+                    "collateral": 0.0,
+                    "adhoc_margin": 0.0,
+                    "intraday_payin": 0.0,
+                },
+                "utilised": {"debits": 130000.0},
+            }
+        },
+    }
+    metrics = extract_kite_margins_metrics(deficit_payload, segment="equity")
+    assert metrics["available_margin"] == Decimal("0")
+    assert metrics["used_margin"] == Decimal("130000.0")
+
+    # Also when 'net' is omitted and live_balance is negative, clamp to 0 instead of cash
+    no_net_deficit = {
+        "enabled": True,
+        "available": {"cash": 50000.0, "live_balance": -5000.0},
+        "utilised": {"debits": 55000.0},
+    }
+    assert extract_kite_margins_metrics(no_net_deficit)["available_margin"] == Decimal("0")
+
+    # 2. Same-ms numeric trade_ids ('99' vs '100') sort numerically & advance cursor cleanly
+    @dataclass
+    class _Cfg:
+        account_id: str = "AB1234"
+        environment: str = "paper"
+        write_enabled: bool = False
+        options: dict[str, str] = field(default_factory=dict)
+
+    def _trades_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/trades":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": [
+                        {
+                            "trade_id": "100",
+                            "order_id": "OID_1",
+                            "exchange": "NSE",
+                            "tradingsymbol": "INFY",
+                            "average_price": 1548.5,
+                            "quantity": 5,
+                            "transaction_type": "BUY",
+                            "fill_timestamp": "2026-12-10 09:24:25",
+                        },
+                        {
+                            "trade_id": "99",
+                            "order_id": "OID_1",
+                            "exchange": "NSE",
+                            "tradingsymbol": "INFY",
+                            "average_price": 1548.0,
+                            "quantity": 3,
+                            "transaction_type": "BUY",
+                            "fill_timestamp": "2026-12-10 09:24:25",
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    manifest = build_manifest()
+    desc = manifest.routes["ZERODHA___STK"]
+    feed = ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=TEST_API_KEY,
+        api_secret=TEST_API_SECRET,
+        access_token=TEST_ACCESS_TOKEN,
+        user_id=TEST_USER_ID,
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_trades_handler),
+    )
+    with ZerodhaLiveRouteDriver(
+        manifest=manifest, descriptor=desc, route_config=_Cfg(), feed=feed
+    ) as drv:
+        fills, cur1 = drv.fetch_fills("AB1234")
+        assert [f.fill_id for f in fills] == ["99", "100"]
+        assert cur1 is not None and cur1.endswith(":100")
+        fills2, cur2 = drv.fetch_fills("AB1234", cursor=cur1)
+        assert fills2 == ()
+        assert cur2 == cur1
+
+    # 3. Fractional epoch strings, Decimal epochs, and Kite IST 'HH:MM:SS' strings parse cleanly
+    dt_frac = parse_zerodha_timestamp_utc("1733803200.5")
+    assert dt_frac.timestamp() == pytest.approx(1733803200.5)
+    dt_dec = parse_zerodha_timestamp_utc(Decimal("1733803200.25"))
+    assert dt_dec.timestamp() == pytest.approx(1733803200.25)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    dt_time_only = parse_zerodha_timestamp_utc("09:24:25")
+    dt_in_ist = dt_time_only.astimezone(ist)
+    assert (dt_in_ist.hour, dt_in_ist.minute, dt_in_ist.second) == (9, 24, 25)

@@ -27,6 +27,7 @@ Grounded verbatim in official Kite Connect v3 documentation:
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -79,11 +80,17 @@ TIMEFRAME_TO_KITE_INTERVAL: dict[str, tuple[str, int, int]] = {
     "day": ("day", 86400, 2000),
 }
 
+_NUMERIC_EPOCH_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _IST_DATETIME_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%d %H:%M",
     "%Y-%m-%dT%H:%M:%S%z",
     "%Y-%m-%d",
+)
+_IST_TIME_ONLY_FORMATS: tuple[str, ...] = (
+    "%H:%M:%S.%f",
+    "%H:%M:%S",
+    "%H:%M",
 )
 
 __all__ = [
@@ -232,15 +239,15 @@ def ws_scaled_int_to_inr(
 
 
 def parse_zerodha_timestamp_utc(raw_ts: Any) -> datetime:
-    """Parse Kite IST timestamps (`yyyy-mm-dd hh:mm:ss` / ISO `+0530` / Unix epoch) to UTC."""
+    """Parse Kite IST timestamps (`yyyy-mm-dd hh:mm:ss`, `HH:MM:SS`, ISO, epoch) to UTC."""
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=_IST).astimezone(UTC)
         return raw_ts.astimezone(UTC)
 
-    if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
+    if isinstance(raw_ts, int | float | Decimal) and not isinstance(raw_ts, bool):
         val = float(raw_ts)
-        if val <= 0:
+        if not math.isfinite(val) or val <= 0:
             return datetime.now(UTC)
         if val > 10_000_000_000:
             val /= 1000.0
@@ -250,9 +257,9 @@ def parse_zerodha_timestamp_utc(raw_ts: Any) -> datetime:
     if not text or text == "0":
         return datetime.now(UTC)
 
-    if text.isdigit():
+    if _NUMERIC_EPOCH_RE.match(text):
         val = float(text)
-        if val <= 0:
+        if not math.isfinite(val) or val <= 0:
             return datetime.now(UTC)
         if val > 10_000_000_000:
             val /= 1000.0
@@ -273,6 +280,14 @@ def parse_zerodha_timestamp_utc(raw_ts: Any) -> datetime:
             if dt.tzinfo is None:
                 return dt.replace(tzinfo=_IST).astimezone(UTC)
             return dt.astimezone(UTC)
+        except ValueError:
+            continue
+
+    for t_fmt in _IST_TIME_ONLY_FORMATS:
+        try:
+            t_only = datetime.strptime(text, t_fmt).time()
+            today_ist = datetime.now(_IST).date()
+            return datetime.combine(today_ist, t_only, tzinfo=_IST).astimezone(UTC)
         except ValueError:
             continue
 
@@ -383,6 +398,13 @@ def parse_zerodha_fills_cursor(cursor: str | None) -> tuple[int, str]:
     return (int(ms_part), tid_part.strip())
 
 
+def _fill_id_order_key(fid: str) -> tuple[int, int, str]:
+    """Total order key over numeric and alphanumeric trade/fill identifiers."""
+    if fid.isdigit():
+        return (0, int(fid), "")
+    return (1, 0, fid)
+
+
 def is_fill_after_cursor(
     *,
     exec_ms: int,
@@ -396,6 +418,4 @@ def is_fill_after_cursor(
         return True
     if exec_ms < cursor_ms:
         return False
-    if fill_id.isdigit() and cursor_fid.isdigit():
-        return int(fill_id) > int(cursor_fid)
-    return fill_id > cursor_fid
+    return _fill_id_order_key(fill_id) > _fill_id_order_key(cursor_fid)

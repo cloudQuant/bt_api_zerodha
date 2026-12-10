@@ -198,10 +198,25 @@ def _extract_single_segment_metrics(seg: Mapping[str, Any]) -> dict[str, Decimal
             + to_decimal(util_map.get("payout"), "0"),
         )
 
-    if "net" in seg and net_val >= Decimal("0"):
-        available_margin = net_val
-    elif live_bal > Decimal("0"):
-        available_margin = live_bal
+    raw_net = seg.get("net")
+    has_explicit_net = (
+        "net" in seg
+        and raw_net is not None
+        and not isinstance(raw_net, bool)
+        and str(raw_net).strip() != ""
+    )
+    raw_live_bal = avail_map.get("live_balance")
+    has_explicit_live_bal = (
+        "live_balance" in avail_map
+        and raw_live_bal is not None
+        and not isinstance(raw_live_bal, bool)
+        and str(raw_live_bal).strip() != ""
+    )
+
+    if has_explicit_net:
+        available_margin = max(Decimal("0"), net_val)
+    elif has_explicit_live_bal and live_bal != Decimal("0"):
+        available_margin = max(Decimal("0"), live_bal)
     else:
         available_margin = max(Decimal("0"), cash + collateral + adhoc - used_margin)
 
