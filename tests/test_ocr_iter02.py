@@ -1226,3 +1226,18 @@ def test_ocr09_token_registry_bijection_bool_guards_segment_aliases_and_multicol
     bad_binding = extract_zerodha_credentials(malformed_kw)
     assert bad_binding.api_key is None
     assert has_usable_kite_session(bad_binding) is False
+
+
+# ── OCR-10: PR CI Package Metadata Check (twine --strict) & Pytest strict_markers ──
+def test_ocr10_ci_twine_strict_check_and_pyproject_strict_markers() -> None:
+    import tomllib
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    dev_deps = pyproject_data["project"]["optional-dependencies"]["dev"]
+    assert any(dep.startswith("twine") for dep in dev_deps)
+    assert "--strict-markers" in pyproject_data["tool"]["pytest"]["ini_options"]["addopts"]
+
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "python -m twine check --strict dist/*" in ci_text

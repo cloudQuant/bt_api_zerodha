@@ -49,3 +49,6 @@ jobs:
 
       - name: Build sdist and wheel
         run: python -m build
+
+      - name: Validate package metadata
+        run: python -m twine check --strict dist/*
