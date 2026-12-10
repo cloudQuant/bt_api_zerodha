@@ -10,8 +10,9 @@ Enforces L0 write-safety and official Kite Connect v3 / SEBI regulatory invarian
    Newly placed orders return `OrderLifecycleStatus.SUBMITTED` (`filled_quantity=0`), with optional
    idempotent `GET /orders/{order_id}` confirmation when `venue_extensions["confirm_order_history"]`
    is set.
-3. Rejects discontinued Bracket Orders (`variety='bo'`), unsupported `post_only`, `FOK`, and
-   `tag > 20` characters pre-dispatch before entering the wire.
+3. Rejects discontinued Bracket Orders (`variety='bo'`), unsupported `post_only`, `FOK`,
+   `tag > 20` characters, duplicate `client_order_id` on the same account, and symbol mismatches
+   pre-dispatch before entering the wire.
 4. Maps `AmbiguousWriteError`, post-wire timeouts/5xx, and Kite `NetworkException`,
    `GeneralException`, and `DataException` to `WriteStatus.EXECUTION_UNKNOWN`
    (`execution_unknown=True`) with ZERO retries!
@@ -29,6 +30,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from bt_api_base._compat import Self
 from bt_api_base.contracts.errors import (
     AmbiguousWriteError,
     CapabilityNotSupportedError,
@@ -335,17 +337,20 @@ class ZerodhaDirectWriteProvider:
         spec_resolver: Callable[[str], InstrumentSpec | None] | None = None,
     ) -> None:
         self.route = str(route or "ZERODHA___STK").strip().upper()
+        self._owns_feed = feed is None
         self._feed = feed if feed is not None else ZerodhaRequestDataStock(exchange_name=self.route)
         self.execution_ids_trading_day_scoped: bool = False
         self._codec = ZerodhaSymbolCodec("STK", token_registry=self._feed.token_registry)
         self._spec_resolver = spec_resolver
         self._lock = threading.RLock()
+        self._closed = False
         self._generation = 1
         self._seq = 0
         self._max_tracked_orders = max(16, int(max_tracked_orders))
         self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
         self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._order_id_by_tag: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._tag_by_order_id: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
         self._strategy_by_order_id: OrderedDict[str, str | None] = OrderedDict()
         self._last_order_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
@@ -353,6 +358,33 @@ class ZerodhaDirectWriteProvider:
     @property
     def feed(self) -> ZerodhaRequestDataStock:
         return self._feed
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def _ensure_open(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise ContractError(f"[{self.route}] ZerodhaDirectWriteProvider is already closed")
+
+    def close(self, *, disconnect_feed: bool | None = None) -> None:
+        """Close the direct write provider (and owned feed when created internally)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            should_disconnect = self._owns_feed if disconnect_feed is None else disconnect_feed
+        if should_disconnect:
+            self._feed.disconnect()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
 
     def current_session_generation(self) -> int:
         with self._lock:
@@ -369,6 +401,7 @@ class ZerodhaDirectWriteProvider:
         account_id: str,
         client_order_id: str | None = None,
     ) -> NativeOrderIdentity:
+        self._ensure_open()
         with self._lock:
             self._seq += 1
             coid = client_order_id or f"ZK{self._seq:08d}"
@@ -456,9 +489,18 @@ class ZerodhaDirectWriteProvider:
             self._order_id_by_acct_coid[acct_key] = oid_str
             self._order_id_by_acct_coid.move_to_end(acct_key)
             if tag_str:
+                prev_tag_key = self._tag_by_order_id.get(oid_str)
                 tag_key = (snap.account_id, tag_str)
+                if (
+                    prev_tag_key is not None
+                    and prev_tag_key != tag_key
+                    and self._order_id_by_tag.get(prev_tag_key) == oid_str
+                ):
+                    self._order_id_by_tag.pop(prev_tag_key, None)
                 self._order_id_by_tag[tag_key] = oid_str
                 self._order_id_by_tag.move_to_end(tag_key)
+                self._tag_by_order_id[oid_str] = tag_key
+                self._tag_by_order_id.move_to_end(oid_str)
             self._coid_by_order_id[oid_str] = coid_str
             self._coid_by_order_id.move_to_end(oid_str)
             self._last_order_by_id[oid_str] = snap
@@ -484,12 +526,26 @@ class ZerodhaDirectWriteProvider:
                     evicted_oid, evicted_coid = self._coid_by_order_id.popitem(last=False)
                 evicted_snap = self._last_order_by_id.pop(evicted_oid, None)
                 self._strategy_by_order_id.pop(evicted_oid, None)
+                evicted_tag_key = self._tag_by_order_id.pop(evicted_oid, None)
+                if (
+                    evicted_tag_key is not None
+                    and self._order_id_by_tag.get(evicted_tag_key) == evicted_oid
+                ):
+                    self._order_id_by_tag.pop(evicted_tag_key, None)
                 if self._order_id_by_coid.get(evicted_coid) == evicted_oid:
                     self._order_id_by_coid.pop(evicted_coid, None)
                 if evicted_snap is not None:
                     ev_acct = (evicted_snap.account_id, evicted_coid)
                     if self._order_id_by_acct_coid.get(ev_acct) == evicted_oid:
                         self._order_id_by_acct_coid.pop(ev_acct, None)
+                    snap_tag = str(evicted_snap.venue_extensions.get("tag") or "").strip()
+                    if snap_tag:
+                        ev_tag_key = (evicted_snap.account_id, snap_tag)
+                        if self._order_id_by_tag.get(ev_tag_key) == evicted_oid:
+                            self._order_id_by_tag.pop(ev_tag_key, None)
+
+            while len(self._order_id_by_tag) > self._max_tracked_orders:
+                self._order_id_by_tag.popitem(last=False)
 
     def _redact(self, msg: object) -> str:
         return redact_zerodha_sensitive_data(str(msg), self._feed.credential_binding)
@@ -594,6 +650,7 @@ class ZerodhaDirectWriteProvider:
         operation: str,
         request: object,
     ) -> None:
+        self._ensure_open()
         if grant.route != self.route:
             raise WriteAdmissionDeniedError(
                 f"[{self.route}] WriteAdmissionGrant route mismatch: {grant.route!r}"
@@ -734,6 +791,17 @@ class ZerodhaDirectWriteProvider:
             tag_str = derive_zerodha_order_tag(coid, explicit_tag=explicit_tag)
         except ContractError as exc:
             return self._reject(grant, native_id, "InputException", exc)
+
+        with self._lock:
+            existing_oid = self._order_id_by_acct_coid.get((native_id.account_id, coid))
+        if existing_oid is not None:
+            return self._reject(
+                grant,
+                native_id,
+                "DUPLICATE_CLIENT_ORDER_ID",
+                f"Duplicate client_order_id {coid!r} on account {native_id.account_id!r} "
+                f"(already tracked as order_id={existing_oid!r})",
+            )
 
         px_err = self._validate_price_against_spec(request.price, request.stop_price, spec)
         if px_err is not None:
@@ -1009,6 +1077,14 @@ class ZerodhaDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and canon_sym != prior.symbol:
+            return self._reject(
+                grant,
+                native_id,
+                "ORDER_SYMBOL_MISMATCH",
+                f"Amend symbol {canon_sym!r} != tracked order symbol {prior.symbol!r}",
+            )
+
         ext = request.venue_extensions
         spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
 

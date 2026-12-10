@@ -914,3 +914,152 @@ def test_bhs07_paper_failed_amend_preserves_lock_sell_market_checks_and_mtm_pnl(
         assert pos[0].unrealized_pnl == Decimal("250.00")
         summary = drv.get_account_summary("AB1234")
         assert summary.equity == Decimal("20250.00")
+
+
+# ── BHS-08: DirectWriteProvider Tag Eviction Leak Fix, Close Guard & Duplicate/Symbol Checks ──
+def test_bhs08_direct_writer_tag_eviction_bound_duplicate_coid_symbol_mismatch_and_close() -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    import httpx
+    from bt_api_base.contracts.models import (
+        AmendOrderRequest,
+        OrderLifecycleStatus,
+        OrderRequest,
+        OrderSide,
+        OrderSnapshot,
+        OrderType,
+    )
+    from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
+    from bt_api_base.rate_limiter import RateLimiter
+
+    from bt_api_zerodha.direct_write_provider import ZerodhaDirectWriteProvider
+    from bt_api_zerodha.feeds.stock import ZerodhaRequestDataStock
+
+    key_id, sec_id, acc_id = _ephemeral_creds()
+    wire_calls: list[httpx.Request] = []
+    seq_oid = 1000
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal seq_oid
+        wire_calls.append(req)
+        seq_oid += 1
+        return httpx.Response(200, json={"status": "success", "data": {"order_id": str(seq_oid)}})
+
+    with ZerodhaRequestDataStock(
+        environment="paper",
+        api_key=key_id,
+        api_secret=sec_id,
+        access_token=acc_id,
+        rate_limiter=RateLimiter([]),
+        transport=httpx.MockTransport(_handler),
+    ) as feed:
+        writer = ZerodhaDirectWriteProvider(feed, route="ZERODHA___STK", max_tracked_orders=16)
+
+        def _grant(idx: int, coid: str | None = None) -> WriteAdmissionGrant:
+            nid = writer.reserve_native_identity(account_id="AB1234", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=f"bhs08-{idx}",
+                route="ZERODHA___STK",
+                session_generation=writer.current_session_generation(),
+                native_identity=nid,
+            )
+
+        # 1. Place order + pre-dispatch duplicate client_order_id + amend symbol mismatch (0 wire)
+        out1 = writer.send_single_write(
+            _grant(1, "DW8-001"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1500.00"),
+                client_order_id="DW8-001",
+            ),
+        )
+        assert out1.status == WriteStatus.SENT
+        assert len(wire_calls) == 1
+
+        out_dup = writer.send_single_write(
+            _grant(2, "DW8-001"),
+            "place_order",
+            OrderRequest(
+                symbol="NSE:INFY",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("5"),
+                quantity_unit="shares",
+                price=Decimal("1500.00"),
+                client_order_id="DW8-001",
+            ),
+        )
+        assert out_dup.status == WriteStatus.DEFINITE_REJECT
+        assert out_dup.error_code == "DUPLICATE_CLIENT_ORDER_ID"
+        assert len(wire_calls) == 1
+
+        out_sym_mm = writer.send_single_write(
+            _grant(3),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSE:TCS",
+                client_order_id="DW8-001",
+                new_price=Decimal("1505.00"),
+            ),
+        )
+        assert out_sym_mm.status == WriteStatus.DEFINITE_REJECT
+        assert out_sym_mm.error_code == "ORDER_SYMBOL_MISMATCH"
+        assert len(wire_calls) == 1
+
+        # 2. Record > max_tracked_orders terminal orders -> _order_id_by_tag stays strictly bounded!
+        for i in range(40):
+            oid_i = f"OID-{i:04d}"
+            coid_i = f"COID-{i:04d}"
+            tag_i = f"TAG{i:04d}"
+            snap_i = OrderSnapshot(
+                route="ZERODHA___STK",
+                account_id="AB1234",
+                symbol="NSE:INFY",
+                order_id=oid_i,
+                client_order_id=coid_i,
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                status=OrderLifecycleStatus.FILLED,
+                quantity=Decimal("1"),
+                filled_quantity=Decimal("1"),
+                quantity_unit="shares",
+                price=Decimal("1500.00"),
+                updated_at_utc=datetime.now(UTC),
+                venue_extensions={"tag": tag_i},
+            )
+            writer._record_tracked_order(
+                oid_str=oid_i,
+                coid_str=coid_i,
+                tag_str=tag_i,
+                snap=snap_i,
+                strategy_id="S1",
+            )
+        assert len(writer._coid_by_order_id) <= 16
+        assert len(writer._order_id_by_tag) <= 16
+        assert len(writer._tag_by_order_id) <= 16
+
+        # 3. close() blocks further reserve_native_identity & send_single_write
+        pre_close_grant = _grant(99, "DW8-099")
+        writer.close()
+        assert writer.is_closed is True
+        with pytest.raises(ContractError, match="already closed"):
+            writer.reserve_native_identity(account_id="AB1234")
+        with pytest.raises(ContractError, match="already closed"):
+            writer.send_single_write(
+                pre_close_grant,
+                "place_order",
+                OrderRequest(
+                    symbol="NSE:INFY",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1"),
+                    quantity_unit="shares",
+                    price=Decimal("1500.00"),
+                ),
+            )

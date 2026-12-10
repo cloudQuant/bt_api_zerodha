@@ -1314,6 +1314,7 @@ class ZerodhaLiveRouteDriver(ZerodhaPaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
+        self._direct_writer.close(disconnect_feed=False)
         self._feed.disconnect()
 
     def __enter__(self) -> Self:
