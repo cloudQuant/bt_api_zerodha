@@ -1,0 +1,55 @@
+{
+  "status": "success",
+  "data": {
+    "net": [
+      {
+        "tradingsymbol": "INFY",
+        "exchange": "NSE",
+        "instrument_token": 408065,
+        "product": "MIS",
+        "quantity": 20,
+        "overnight_quantity": 0,
+        "multiplier": 1,
+        "average_price": 1540.0,
+        "close_price": 1536.05,
+        "last_price": 1548.5,
+        "value": -30800.0,
+        "pnl": 170.0,
+        "m2m": 170.0,
+        "unrealised": 170.0,
+        "realised": 0.0,
+        "buy_quantity": 20,
+        "buy_price": 1540.0,
+        "buy_value": 30800.0,
+        "buy_m2m": 30800.0,
+        "day_buy_quantity": 20,
+        "day_buy_price": 1540.0,
+        "day_buy_value": 30800.0,
+        "sell_quantity": 0,
+        "sell_price": 0.0,
+        "sell_value": 0.0,
+        "sell_m2m": 0.0,
+        "day_sell_quantity": 0,
+        "day_sell_price": 0.0,
+        "day_sell_value": 0.0
+      }
+    ],
+    "day": [
+      {
+        "tradingsymbol": "INFY",
+        "exchange": "NSE",
+        "instrument_token": 408065,
+        "product": "MIS",
+        "quantity": 20,
+        "overnight_quantity": 0,
+        "multiplier": 1,
+        "average_price": 1540.0,
+        "last_price": 1548.5,
+        "pnl": 170.0,
+        "m2m": 170.0,
+        "unrealised": 170.0,
+        "realised": 0.0
+      }
+    ]
+  }
+}

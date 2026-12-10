@@ -1,0 +1,44 @@
+{
+  "status": "success",
+  "data": {
+    "NSE:INFY": {
+      "instrument_token": 408065,
+      "timestamp": "2026-12-10 10:15:30",
+      "last_trade_time": "2026-12-10 10:15:29",
+      "last_price": 1548.5,
+      "last_quantity": 25,
+      "buy_quantity": 184520,
+      "sell_quantity": 192310,
+      "volume": 3412500,
+      "average_price": 1544.2,
+      "oi": 0,
+      "oi_day_high": 0,
+      "oi_day_low": 0,
+      "net_change": 12.45,
+      "lower_circuit_limit": 1393.65,
+      "upper_circuit_limit": 1703.35,
+      "ohlc": {
+        "open": 1538.0,
+        "high": 1552.0,
+        "low": 1535.1,
+        "close": 1536.05
+      },
+      "depth": {
+        "buy": [
+          {"price": 1548.45, "quantity": 120, "orders": 4},
+          {"price": 1548.4, "quantity": 250, "orders": 7},
+          {"price": 1548.35, "quantity": 310, "orders": 9},
+          {"price": 1548.3, "quantity": 400, "orders": 11},
+          {"price": 1548.25, "quantity": 520, "orders": 14}
+        ],
+        "sell": [
+          {"price": 1548.5, "quantity": 95, "orders": 3},
+          {"price": 1548.55, "quantity": 210, "orders": 6},
+          {"price": 1548.6, "quantity": 330, "orders": 8},
+          {"price": 1548.65, "quantity": 410, "orders": 10},
+          {"price": 1548.7, "quantity": 600, "orders": 15}
+        ]
+      }
+    }
+  }
+}

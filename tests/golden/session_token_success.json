@@ -1,0 +1,24 @@
+{
+  "status": "success",
+  "data": {
+    "user_type": "individual",
+    "email": "trader@example.com",
+    "user_name": "Kite Connect Trader",
+    "user_shortname": "Trader",
+    "broker": "ZERODHA",
+    "exchanges": ["NSE", "NFO", "BFO", "CDS", "BSE", "MCX", "BCD", "MF"],
+    "products": ["CNC", "NRML", "MIS", "CO", "MTF"],
+    "order_types": ["MARKET", "LIMIT", "SL", "SL-M"],
+    "avatar_url": null,
+    "user_id": "AB1234",
+    "api_key": "kitekey1234",
+    "access_token": "accTokValid9876543210abcdef",
+    "public_token": "pubTokValid1234567890abcdef",
+    "refresh_token": "refTokApproved1234567890",
+    "enctoken": "",
+    "login_time": "2026-12-10 09:00:05",
+    "meta": {
+      "demat_consent": "physical"
+    }
+  }
+}

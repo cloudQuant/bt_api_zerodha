@@ -1,0 +1,57 @@
+{
+  "status": "success",
+  "data": {
+    "equity": {
+      "enabled": true,
+      "net": 245000.5,
+      "available": {
+        "adhoc_margin": 0.0,
+        "cash": 250000.0,
+        "opening_balance": 275000.0,
+        "live_balance": 245000.5,
+        "collateral": 0.0,
+        "intraday_payin": 0.0
+      },
+      "utilised": {
+        "debits": 29999.5,
+        "exposure": 10000.0,
+        "m2m_realised": 450.0,
+        "m2m_unrealised": 1250.25,
+        "option_premium": 0.0,
+        "payout": 0.0,
+        "span": 19999.5,
+        "holding_sales": 0.0,
+        "turnover": 0.0,
+        "liquid_collateral": 0.0,
+        "stock_collateral": 0.0,
+        "delivery": 0.0
+      }
+    },
+    "commodity": {
+      "enabled": true,
+      "net": 100000.0,
+      "available": {
+        "adhoc_margin": 0.0,
+        "cash": 100000.0,
+        "opening_balance": 100000.0,
+        "live_balance": 100000.0,
+        "collateral": 0.0,
+        "intraday_payin": 0.0
+      },
+      "utilised": {
+        "debits": 0.0,
+        "exposure": 0.0,
+        "m2m_realised": 0.0,
+        "m2m_unrealised": 0.0,
+        "option_premium": 0.0,
+        "payout": 0.0,
+        "span": 0.0,
+        "holding_sales": 0.0,
+        "turnover": 0.0,
+        "liquid_collateral": 0.0,
+        "stock_collateral": 0.0,
+        "delivery": 0.0
+      }
+    }
+  }
+}

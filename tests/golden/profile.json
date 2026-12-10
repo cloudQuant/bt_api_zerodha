@@ -1,0 +1,18 @@
+{
+  "status": "success",
+  "data": {
+    "user_id": "AB1234",
+    "user_type": "individual",
+    "email": "trader@example.com",
+    "user_name": "Kite Connect Trader",
+    "user_shortname": "Trader",
+    "broker": "ZERODHA",
+    "exchanges": ["NSE", "NFO", "BFO", "CDS", "BSE", "MCX", "BCD"],
+    "products": ["CNC", "NRML", "MIS", "CO", "MTF"],
+    "order_types": ["MARKET", "LIMIT", "SL", "SL-M"],
+    "avatar_url": null,
+    "meta": {
+      "demat_consent": "physical"
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "token_expired": {
+    "status": "error",
+    "message": "Incorrect `api_key` or `access_token`.",
+    "error_type": "TokenException"
+  },
+  "invalid_checksum": {
+    "status": "error",
+    "message": "Invalid `checksum`.",
+    "error_type": "TokenException"
+  },
+  "permission_denied_personal_plan": {
+    "status": "error",
+    "message": "Insufficient permission for that call.",
+    "error_type": "PermissionException"
+  },
+  "input_invalid_symbol": {
+    "status": "error",
+    "message": "Invalid `tradingsymbol`.",
+    "error_type": "InputException"
+  },
+  "order_insufficient_margin": {
+    "status": "error",
+    "message": "Insufficient funds. Required margin is 31000.00 but available margin is 12000.00.",
+    "error_type": "MarginException"
+  },
+  "order_rejected": {
+    "status": "error",
+    "message": "Market orders without market_protection are blocked.",
+    "error_type": "OrderException"
+  },
+  "oms_network_ambiguous": {
+    "status": "error",
+    "message": "The backend OMS is down and the API is unable to communicate with it.",
+    "error_type": "NetworkException"
+  },
+  "general_server_ambiguous": {
+    "status": "error",
+    "message": "Something unexpected went wrong.",
+    "error_type": "GeneralException"
+  },
+  "data_gateway_ambiguous": {
+    "status": "error",
+    "message": "Unexpected response from OMS gateway.",
+    "error_type": "DataException"
+  }
+}

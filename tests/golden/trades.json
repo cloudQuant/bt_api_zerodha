@@ -1,0 +1,20 @@
+{
+  "status": "success",
+  "data": [
+    {
+      "trade_id": "10000011",
+      "order_id": "220303000309999",
+      "exchange": "NSE",
+      "tradingsymbol": "SBIN",
+      "instrument_token": 779521,
+      "product": "CNC",
+      "average_price": 812.4,
+      "quantity": 5,
+      "exchange_order_id": "1000000001499999",
+      "transaction_type": "BUY",
+      "fill_timestamp": "2026-12-10 09:24:25",
+      "order_timestamp": "09:24:25",
+      "exchange_timestamp": "2026-12-10 09:24:25"
+    }
+  ]
+}
