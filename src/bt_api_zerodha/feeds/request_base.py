@@ -184,6 +184,49 @@ def _encode_query_pairs(
     return urllib.parse.urlencode(pairs, safe="-_.~:")
 
 
+def _sanitize_relative_api_path(raw_path: str) -> str:
+    """Ensure raw REST/CSV paths remain strictly relative to `base_url` without SSRF or `..`."""
+    if not isinstance(raw_path, str):
+        raise ContractError(f"[ZERODHA] REST path must be a string, got {type(raw_path).__name__}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+        raise ContractError("[ZERODHA] REST path contains illegal control characters")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ContractError("[ZERODHA] REST path must not be empty")
+    if (
+        cleaned.startswith("//")
+        or "://" in cleaned
+        or "\\" in cleaned
+        or "#" in cleaned
+        or "{" in cleaned
+        or "}" in cleaned
+    ):
+        raise ContractError(
+            f"[ZERODHA] External authority, fragment, or unformatted placeholder forbidden in "
+            f"relative REST path {raw_path!r}"
+        )
+    rel = cleaned if cleaned.startswith("/") else f"/{cleaned}"
+    if rel.startswith("//"):
+        raise ContractError(f"[ZERODHA] Protocol-relative REST path is forbidden: {raw_path!r}")
+
+    path_part, sep, query_part = rel.partition("?")
+    unquoted_path = urllib.parse.unquote(path_part)
+    for candidate in (path_part, unquoted_path):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+            raise ContractError("[ZERODHA] Encoded control character in REST path")
+        if "\\" in candidate or "//" in candidate:
+            raise ContractError(f"[ZERODHA] Illegal path separator in REST path {raw_path!r}")
+        segments = [seg for seg in candidate.split("/") if seg]
+        if any(seg in {".", ".."} for seg in segments):
+            raise ContractError(f"[ZERODHA] Path traversal segment forbidden in {raw_path!r}")
+
+    if sep:
+        unquoted_query = urllib.parse.unquote(query_part)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unquoted_query):
+            raise ContractError("[ZERODHA] Encoded control character in REST query string")
+    return rel
+
+
 class ZerodhaRequestData(Feed, RestFeedMixin):
     """Zero-fake-data HTTP REST base feed for Zerodha Kite Connect v3."""
 
@@ -476,11 +519,7 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             return resolved_method.upper(), resolved_path, resolved_enc
         resolved_method = (method or "GET").upper()
         resolved_enc = encoding or ("query" if resolved_method in {"GET", "DELETE"} else "form")
-        resolved_path = (
-            endpoint_key_or_path
-            if endpoint_key_or_path.startswith("/")
-            else f"/{endpoint_key_or_path}"
-        )
+        resolved_path = _sanitize_relative_api_path(endpoint_key_or_path)
         return resolved_method, resolved_path, resolved_enc
 
     def request(
@@ -520,7 +559,8 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             )
 
         query_str = _encode_query_pairs(params)
-        eff_path = f"{resolved_path}?{query_str}" if query_str else resolved_path
+        q_sep = "&" if "?" in resolved_path else "?"
+        eff_path = f"{resolved_path}{q_sep}{query_str}" if query_str else resolved_path
         headers = self._build_headers(include_authorization=include_authorization)
         spec = EndpointSpec(
             method=resolved_method,
@@ -582,7 +622,8 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             )
 
         query_str = _encode_query_pairs(params)
-        eff_path = f"{resolved_path}?{query_str}" if query_str else resolved_path
+        q_sep = "&" if "?" in resolved_path else "?"
+        eff_path = f"{resolved_path}{q_sep}{query_str}" if query_str else resolved_path
         headers = self._build_headers(include_authorization=include_authorization)
         spec = EndpointSpec(
             method=resolved_method,
@@ -619,6 +660,7 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
         """Fetch plain or gzipped CSV endpoints (`/instruments`, `/instruments/:exch`, `/mf/*`)."""
         if self._is_closed:
             raise ContractError("[ZERODHA] ZerodhaRequestData is already closed")
+        safe_path = _sanitize_relative_api_path(path)
         max_comp = parse_strict_int(
             max_compressed_bytes,
             field_name="max_compressed_bytes",
@@ -629,17 +671,17 @@ class ZerodhaRequestData(Feed, RestFeedMixin):
             field_name="max_decompressed_bytes",
             min_value=1,
         )
-        if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", path):
+        if self._rate_limiter is not None and not self._rate_limiter.acquire("GET", safe_path):
             raise UnifiedRateLimitError(
                 venue="ZERODHA",
-                message=f"Local RateLimiter rejected GET {path}",
+                message=f"Local RateLimiter rejected GET {safe_path}",
             )
         headers = self._build_headers(
             include_authorization=include_authorization,
             accept="text/csv, application/json;q=0.9, */*;q=0.8",
         )
         client = self.http_engine._get_client()
-        resp = client.get(path, headers=headers)
+        resp = client.get(safe_path, headers=headers)
         if resp.status_code == 429:
             raise UnifiedRateLimitError(venue="ZERODHA", response=resp.text)
         if resp.status_code >= 400:
